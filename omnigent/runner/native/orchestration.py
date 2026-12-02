@@ -8729,12 +8729,111 @@ def _gateway_breaks_claude_auto_mode(base_url: str | None) -> bool:
 
 
 def _claude_launch_base_url(launch_env: Mapping[str, str] | None) -> str | None:
-    """Use the explicit transport, or the managed/user/process env precedence."""
+    """Use the explicit transport, or the managed/user/process env precedence.
+
+    A blank value (``ANTHROPIC_BASE_URL=``) means the launch removes the
+    setting, so it is ignored rather than treated as the empty endpoint that
+    would otherwise mask a managed or ambient one.
+    """
     from omnigent.harnesses.claude_native.main import claude_ambient_transport
 
-    return (launch_env or {}).get("ANTHROPIC_BASE_URL") or dict(
-        claude_ambient_transport().env
-    ).get("ANTHROPIC_BASE_URL")
+    explicit = ((launch_env or {}).get("ANTHROPIC_BASE_URL") or "").strip()
+    if explicit:
+        return explicit
+    return dict(claude_ambient_transport().env).get("ANTHROPIC_BASE_URL")
+
+
+def _claude_settings_base_url() -> str | None:
+    """The ``ANTHROPIC_BASE_URL`` Claude Code's own managed or user settings pin, if any."""
+    from omnigent.harnesses.claude_native.main import _managed_settings_paths
+    from omnigent.onboarding.ambient import (
+        read_claude_managed_settings,
+        read_claude_user_settings,
+    )
+
+    for settings in (
+        read_claude_managed_settings(_managed_settings_paths()),
+        read_claude_user_settings(),
+    ):
+        env = settings.get("env") if isinstance(settings, dict) else None
+        if isinstance(env, dict):
+            base_url = str(env.get("ANTHROPIC_BASE_URL") or "").strip()
+            if base_url:
+                return base_url
+    return None
+
+
+def _gateway_guard_base_url(
+    command: str,
+    args: Sequence[str],
+    provider_env: Mapping[str, str] | None,
+) -> str | None:
+    """
+    The endpoint a (possibly wrapped) launch reaches, for the auto-mode guard.
+
+    A modeled ``env`` wrapper applies its own unsets and assignments over the
+    provider env and the ambient (managed/user/process) transport, in the same
+    order the terminal does. A wrapper that removes ``ANTHROPIC_BASE_URL``
+    leaves Claude Code its own settings files, which still apply; project
+    settings and ``--setting-sources`` are not modeled. Any other executable is
+    opaque — it is never run — so the provider/ambient endpoint stands.
+
+    :param command: The configured launch command, e.g. ``"env"`` or ``"claude"``.
+    :param args: The full pre-augmentation argv, e.g.
+        ``["ANTHROPIC_BASE_URL=http://gw:20128/v1", "claude", "--permission-mode", "auto"]``.
+    :param provider_env: The resolved provider/terminal env, e.g.
+        ``{"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}``.
+    :returns: The effective ``ANTHROPIC_BASE_URL``, or ``None`` for a direct login.
+    """
+    from omnigent.harnesses.claude_native.main import claude_ambient_transport
+    from omnigent.host.harness_startup import env_wrapper_environment
+
+    env = {**dict(claude_ambient_transport().env), **(provider_env or {})}
+    wrapper = env_wrapper_environment(command, list(args), {**os.environ, **env})
+    if wrapper is None:
+        # A direct launch (or an opaque wrapper) judges what it states/ambient.
+        return _claude_launch_base_url(provider_env)
+    if not wrapper.inherit:
+        env = {}
+    for name in wrapper.unset:
+        env.pop(name, None)
+    env.update(wrapper.variables)
+    base_url = (env.get("ANTHROPIC_BASE_URL") or "").strip()
+    if base_url:
+        return base_url
+    # The wrapper stripped the variable; only Claude's own settings files remain.
+    return _claude_settings_base_url()
+
+
+def _claude_launch_argv(
+    command: str, config_args: Sequence[str], args: Sequence[str]
+) -> tuple[str, ...] | None:
+    """
+    The argv Claude Code itself parses, or ``None`` when it cannot be known.
+
+    A direct ``claude`` launch exposes it, as does a modeled ``env`` wrapper
+    that runs ``claude``. Anything else is opaque (its argv cannot be inferred
+    without running it). The wrapper's own ``--`` is consumed by
+    :func:`env_wrapper_command`, so a ``--`` left here is Claude's positional
+    terminator. ``claude`` may be given by path (``/usr/bin/claude``), so the
+    check is on the basename.
+
+    :param command: The configured launch command, e.g. ``"claude"`` or ``"env"``.
+    :param config_args: Configured args that run before *args*.
+    :param args: Assembled launch args.
+    :returns: Claude's argv, or ``None`` for an opaque wrapper.
+    """
+    combined = [*config_args, *args]
+    executable = command
+    if Path(executable).name == "env":
+        from omnigent.host.harness_startup import env_wrapper_command
+
+        wrapped = env_wrapper_command(command, combined, {**os.environ})
+        if wrapped is None:
+            return None
+        executable, combined = wrapped
+    # A launcher plugin can interpose too; an opaque one is not Claude.
+    return tuple(combined) if Path(executable).name == "claude" else None
 
 
 def _drop_gateway_auto_permission_mode(
@@ -8742,6 +8841,8 @@ def _drop_gateway_auto_permission_mode(
     *,
     base_url: str | None,
     session_id: str,
+    config_args: Sequence[str] = (),
+    command: str = "claude",
 ) -> tuple[str, ...]:
     """
     Pin a gateway-backed launch to ``default`` unless it names a working mode.
@@ -8752,24 +8853,51 @@ def _drop_gateway_auto_permission_mode(
     auto on its own. Both become ``default``, so the session prompts through
     the web UI instead of hanging on its first risky tool.
 
+    Modes are read over the argv Claude Code actually parses, with everything
+    from a ``--`` terminator on treated as positional text. Configured
+    ``harness.claude-native.args`` run before *args*, so a mode in either
+    decides: any explicit mode other than ``auto`` is respected and the launch
+    is left byte-identical; an effective ``auto`` (or no mode at all) is
+    overridden. The override rewrites this launch's own ``auto`` in place, else
+    inserts ``default`` as the last Claude option. An unparsable wrapper argv
+    falls back to scanning *args* alone.
+
     :param args: Assembled base Claude args, e.g. ``("--permission-mode", "auto")``.
     :param base_url: The effective launch ``ANTHROPIC_BASE_URL`` (see
-        :func:`_claude_launch_base_url`).
+        :func:`_gateway_guard_base_url`).
     :param session_id: Session id, for the warning.
-    :returns: *args* unchanged when the guard does not apply, else the same
-        args pinned to ``default``.
+    :param config_args: Configured args that run before *args*, e.g.
+        ``("--permission-mode", "acceptEdits")``.
+    :param command: The configured launch command, e.g. ``"env"``.
+    :returns: *args* unchanged when the guard does not apply or the launch
+        already names a working mode, else *args* with the mode pinned to
+        ``default``.
     """
     from omnigent.harnesses.claude_native.bridge import _arg_value
 
-    effective = _arg_value(args, "--permission-mode")
     if not _gateway_breaks_claude_auto_mode(base_url):
         return args
-    if effective is None:
-        # Claude Code 2.1.3xx defaults to ``auto`` when the flag is absent
-        # (verified by reading the pane footer: no flag renders "auto mode on").
-        # An agent spec with no ``permission_mode`` therefore lands in auto on
-        # every launch, and the classifier behind it cannot answer through a
-        # gateway — so pin the prompting mode explicitly.
+    argv = _claude_launch_argv(command, config_args, args)
+    if argv is not None:
+        pinned = _pin_mode_over_claude_argv(argv, args, len(argv) - len(args))
+    else:
+        # Opaque wrapper argv: no Claude boundary can be inferred, so judge and
+        # rewrite the configured and launch args as one stream. An explicit
+        # working mode there is respected; auto/absent gets ``default`` last.
+        combined = (*config_args, *args)
+        options = combined[: combined.index("--")] if "--" in combined else combined
+        if _arg_value(options, "--permission-mode") not in (None, "auto"):
+            return args
+        pinned = (*_rewrite_auto_modes(list(args), len(options)), "--permission-mode", "default")
+    if _arg_value((*config_args, *args), "--permission-mode") == "auto":
+        _logger.warning(
+            "claude-native session=%s asked for auto permission mode but inference is "
+            "gateway-backed (at %s); auto mode's classifier cannot run "
+            "there and the turn would hang. Launching in default (prompting) mode instead.",
+            session_id,
+            _endpoint_origin_for_log(base_url),
+        )
+    else:
         _logger.warning(
             "claude-native session=%s launched without a permission mode; Claude Code "
             "defaults to auto, whose classifier cannot run through the gateway at %s. "
@@ -8777,38 +8905,61 @@ def _drop_gateway_auto_permission_mode(
             session_id,
             _endpoint_origin_for_log(base_url),
         )
-        return (*args, "--permission-mode", "default")
-    if effective != "auto":
+    return pinned
+
+
+def _pin_mode_over_claude_argv(
+    argv: Sequence[str], args: tuple[str, ...], prefix_len: int
+) -> tuple[str, ...]:
+    """
+    Pin an auto/absent permission mode to ``default`` across Claude's own argv.
+
+    Only *args* (the part after *prefix_len* configured args, which run first
+    and are re-resolved by the launch, so cannot be rewritten here) is returned.
+    An explicit working mode anywhere decides and leaves *args* byte-identical.
+    Otherwise this launch's own autos are rewritten in place and ``default`` is
+    inserted at the end of *args*' option region — before Claude's ``--``
+    terminator when this launch has one — so it wins as the last value.
+
+    Ceiling: a ``--`` inside the configured prefix makes everything after it
+    positional, so no launch-arg insertion can reach Claude as an option there.
+
+    :param argv: Claude's full argv, configured args first.
+    :param args: The launch args to return, i.e. ``argv[prefix_len:]``.
+    :param prefix_len: How many leading ``argv`` entries come from config.
+    :returns: The launch args with the effective mode pinned to ``default``.
+    """
+    from omnigent.harnesses.claude_native.bridge import _arg_value
+
+    terminator = argv.index("--") if "--" in argv else len(argv)
+    if _arg_value(tuple(argv[:terminator]), "--permission-mode") not in (None, "auto"):
+        # An explicit working mode from config or the session is what Claude runs.
         return args
-    # Rewrite both spellings ``_arg_value`` accepts, so the guard cannot fire on
-    # a value it then fails to replace (``--permission-mode=auto``). The bare
-    # form takes the next arg as its value only when that arg is not a flag,
-    # matching ``_arg_value``: otherwise it is left alone rather than overwriting
-    # a following flag.
-    rewritten: list[str] = []
-    idx = 0
-    while idx < len(args):
-        arg = args[idx]
-        if arg == "--permission-mode=auto":
-            rewritten.append("--permission-mode=default")
+    option_end = max(terminator - prefix_len, 0)
+    tail = _rewrite_auto_modes(list(args), option_end)
+    effective_after = _arg_value(
+        (*argv[: min(prefix_len, terminator)], *tail[:option_end]), "--permission-mode"
+    )
+    if effective_after in (None, "auto"):
+        insert_at = option_end if terminator > prefix_len else len(tail)
+        tail[insert_at:insert_at] = ["--permission-mode", "default"]
+    return tuple(tail)
+
+
+def _rewrite_auto_modes(args: list[str], option_count: int) -> list[str]:
+    """Rewrite each ``--permission-mode auto`` in ``args[:option_count]`` to ``default``."""
+    for idx in range(min(option_count, len(args))):
+        if args[idx] == "--permission-mode=auto":
+            args[idx] = "--permission-mode=default"
         elif (
-            arg == "--permission-mode"
+            args[idx] == "--permission-mode"
             and idx + 1 < len(args)
             and not args[idx + 1].startswith("--")
         ):
-            rewritten.extend((arg, "default"))
-            idx += 1  # consume the replaced value
-        else:
-            rewritten.append(arg)
-        idx += 1
-    _logger.warning(
-        "claude-native session=%s asked for auto permission mode but inference is "
-        "gateway-backed (at %s); auto mode's classifier cannot run "
-        "there and the turn would hang. Launching in default (prompting) mode instead.",
-        session_id,
-        _endpoint_origin_for_log(base_url),
-    )
-    return tuple(rewritten)
+            args[idx + 1] = "default"
+        elif args[idx] == "--":
+            break
+    return args
 
 
 def _endpoint_origin_for_log(base_url: str | None) -> str:
@@ -8817,18 +8968,15 @@ def _endpoint_origin_for_log(base_url: str | None) -> str:
 
     :param base_url: The effective base URL, or ``None``.
     :returns: ``scheme://host[:port]``, or ``"an unnamed endpoint"`` when there
-        is no usable URL.
+        is no parsed scheme/host/port to name.
     """
     from omnigent.harnesses.claude_native.main import _endpoint_origin
 
     if not base_url:
         return "an unnamed endpoint"
-    try:
-        origin = _endpoint_origin(base_url)
-    except ValueError:
-        return "an unparseable endpoint"
-    # ``_endpoint_origin`` returns the input unchanged when it has no scheme.
-    return origin if "//" in origin else "an unnamed endpoint"
+    # ``_endpoint_origin`` never echoes the input, so a malformed URL (bad port,
+    # scheme-relative, no host) cannot put its userinfo or query into the log.
+    return _endpoint_origin(base_url)
 
 
 def _claude_terminal_env_unset(
@@ -10426,28 +10574,24 @@ async def _auto_create_claude_terminal(
         launch_model,
         extra={"session_id": session_id},
     )
-    base_claude_args = _drop_gateway_auto_permission_mode(
-        _build_claude_native_base_args(
-            reasoning_effort=session_effort,
-            # Precedence: per-session ``/model`` override > agent-spec pin
-            # (``executor.model``) > provider default. An explicit ``--model``
-            # in the pass-through args takes precedence over all three.
-            model_override=launch_model,
+    base_claude_args = _build_claude_native_base_args(
+        reasoning_effort=session_effort,
+        # Precedence: per-session ``/model`` override > agent-spec pin
+        # (``executor.model``) > provider default. An explicit ``--model``
+        # in the pass-through args takes precedence over all three.
+        model_override=launch_model,
+        terminal_launch_args=session_launch_args,
+        resume_external_session_id=resume_external_session_id,
+        skip_initial_prompt=await _claude_legacy_prompt_consumed(
+            server_client=server_client,
+            session_id=session_id,
             terminal_launch_args=session_launch_args,
-            resume_external_session_id=resume_external_session_id,
-            skip_initial_prompt=await _claude_legacy_prompt_consumed(
-                server_client=server_client,
-                session_id=session_id,
-                terminal_launch_args=session_launch_args,
-                has_prior_history=(
-                    session_external_id is not None
-                    or fork_source_external_id is not None
-                    or fork_carry_history
-                ),
+            has_prior_history=(
+                session_external_id is not None
+                or fork_source_external_id is not None
+                or fork_carry_history
             ),
         ),
-        base_url=_claude_launch_base_url(claude_config.env if claude_config else None),
-        session_id=session_id,
     )
 
     # Pass ``ap_server_url`` so ``build_hook_settings`` registers the
@@ -10529,6 +10673,27 @@ async def _auto_create_claude_terminal(
     _harness_cfg = load_effective_config(workspace=workspace)
     launch_command = resolve_harness_command("claude-native", default="claude", cfg=_harness_cfg)
     claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
+
+    # The guard must judge the endpoint the launch actually reaches and the mode
+    # the full argv really selects. A configured ``env`` wrapper can re-point the
+    # endpoint (``env ANTHROPIC_BASE_URL=... claude``) and its args prepend the
+    # launch, so pass both through the same wrapper model. Any other executable
+    # stays opaque: the guard judges the endpoint/config mode it can see.
+    configured_claude_args = resolve_harness_args(
+        "claude-native", base_claude_args, cfg=_harness_cfg
+    )
+    config_args = configured_claude_args[: len(configured_claude_args) - len(base_claude_args)]
+    base_claude_args = _drop_gateway_auto_permission_mode(
+        base_claude_args,
+        base_url=_gateway_guard_base_url(
+            launch_command,
+            configured_claude_args,
+            build_native_claude_terminal_env(claude_config),
+        ),
+        session_id=session_id,
+        config_args=config_args,
+        command=launch_command,
+    )
 
     def claude_terminal_spec(
         args: Sequence[str], env: dict[str, str], **extra: Any

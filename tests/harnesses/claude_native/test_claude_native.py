@@ -12781,6 +12781,37 @@ def test_claude_launch_endpoint_label_names_where_inference_goes(
     assert claude_native.claude_launch_endpoint_label(config) == label
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Scheme-relative: no scheme, so there is no origin to name.
+        "//user:secret@gw.example/anthropic?sig=abc",
+        # A scheme with no host is unparseable as an origin.
+        "https://user:secret@/v1?sig=abc",
+        # A malformed port raises while reading ``.port``.
+        "https://user:secret@gw.example:notaport/x?sig=abc",
+        "http://user:secret@[bad?sig=abc",
+        "",
+    ],
+    ids=["scheme-relative", "no-host", "bad-port", "bad-ipv6", "empty"],
+)
+def test_endpoint_origin_never_echoes_the_input(url: str) -> None:
+    """A URL with no parsed scheme/host yields a generic phrase, never the raw input."""
+    origin = claude_native._endpoint_origin(url)
+
+    assert origin == "an unnamed endpoint"
+    assert "secret" not in origin
+    assert "sig=abc" not in origin
+
+
+def test_endpoint_origin_keeps_only_scheme_host_and_port() -> None:
+    """A valid URL reduces to its origin; userinfo and query are dropped."""
+    assert claude_native._endpoint_origin("https://user:pw@gw.example:8443/x?sig=1") == (
+        "https://gw.example:8443"
+    )
+    assert claude_native._endpoint_origin("https://gw.example/x?sig=1") == "https://gw.example"
+
+
 # ── Bare --resume picker: host scoping and concise errors ────────────
 
 

@@ -1665,11 +1665,80 @@ def test_gateway_rewrites_auto_permission_mode_to_default(args, base_url, expect
     )
 
 
+def _effective_launch_mode(result, config_args):
+    """The mode Claude applies for a guard result, over config args + launch args.
+
+    The wrapper's ``claude`` is prepended to form the argv a real ``env``
+    wrapper runs, so the same ``--`` terminator semantics apply.
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+    from omnigent.host.harness_startup import env_wrapper_command
+
+    wrapped = env_wrapper_command("env", ["claude", *config_args, *result], {})
+    assert wrapped is not None, [*config_args, *result]
+    return claude_launch_permission_mode(wrapped[1])
+
+
+@pytest.mark.parametrize(
+    "config_args,args,expected",
+    [
+        # Config args run before the launch args, so a working mode there is the
+        # effective one: appending ``default`` after it would silently override it.
+        (("--permission-mode", "acceptEdits"), (), "acceptEdits"),
+        (("--permission-mode=acceptEdits",), (), "acceptEdits"),
+        # An effective session auto still falls back to prompting.
+        (("--permission-mode", "acceptEdits"), ("--permission-mode", "auto"), "default"),
+        # An auto the config alone carries is overridden, last so it wins.
+        (("--permission-mode", "auto"), (), "default"),
+        (("--permission-mode=auto",), (), "default"),
+        # No mode anywhere: pin the prompting mode.
+        ((), (), "default"),
+        # Ceiling: a ``--`` inside the configured prefix ends Claude's options,
+        # so neither the configured nor any inserted flag is a mode. The launch
+        # cannot fix that from the launch args alone.
+        (("--",), (), None),
+    ],
+    ids=[
+        "config-mode-respected",
+        "config-joined-mode-respected",
+        "session-auto-wins-over-config",
+        "config-auto-overridden",
+        "config-joined-auto-overridden",
+        "absent-pinned",
+        "config-terminator-not-a-mode",
+    ],
+)
+def test_gateway_guard_judges_the_effective_mode_across_config_and_launch_args(
+    config_args, args, expected
+):
+    """Any explicit working mode wins; auto/absent through a proxy prompts instead."""
+    from omnigent.runner.native.orchestration import _drop_gateway_auto_permission_mode
+
+    result = _drop_gateway_auto_permission_mode(
+        args,
+        base_url="http://gw.example:20128/v1",
+        session_id="sid",
+        config_args=config_args,
+        command="env",
+    )
+
+    assert _effective_launch_mode(result, config_args) == expected
+
+
 def test_claude_launch_base_url_reads_the_ambient_env(monkeypatch):
     """An unconfigured launch still inherits the ambient base URL, so the guard must see it."""
+    from omnigent.harnesses.claude_native.main import ClaudeAmbientTransport
     from omnigent.runner.native import orchestration
 
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://gateway.example:20128/v1")
+    # Pin the ambient precedence: a developer's ~/.claude/settings.json gateway
+    # otherwise outranks the process env by design.
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_ambient_transport",
+        lambda: ClaudeAmbientTransport(
+            env=(("ANTHROPIC_BASE_URL", "http://gateway.example:20128/v1"),),
+            user_api_key_helper=False,
+        ),
+    )
     assert orchestration._claude_launch_base_url(None) == "http://gateway.example:20128/v1"
 
 
@@ -1687,3 +1756,179 @@ def test_gateway_auto_warning_hides_credentials(caplog):
     assert "https://gw.example" in caplog.text
     assert "secret" not in caplog.text
     assert "sig=abc" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        # Scheme-relative: no scheme parses, so the old "no `//` in the origin ->
+        # return the input" fallback printed the userinfo and query verbatim.
+        "//user:secret@gw.example/anthropic?sig=abc",
+        # A scheme with no host parses, but the origin helper refused it and
+        # returned the input, leaking the same way.
+        "https://user:secret@/v1?sig=abc",
+        # A malformed port raises while reading ``.port``; the origin helper must
+        # not fall back to echoing the raw value.
+        "https://user:secret@gw.example:notaport/x?sig=abc",
+        "http://user:secret@[bad?sig=abc",
+    ],
+    ids=["scheme-relative", "no-host", "bad-port", "bad-ipv6"],
+)
+def test_gateway_auto_warning_never_echoes_a_malformed_url(caplog, base_url):
+    """A malformed endpoint is named generically: no userinfo or query leaks."""
+    from omnigent.runner.native.orchestration import _drop_gateway_auto_permission_mode
+
+    with caplog.at_level("WARNING"):
+        _drop_gateway_auto_permission_mode(
+            ("--permission-mode", "auto"),
+            base_url=base_url,
+            session_id="sid",
+        )
+
+    assert caplog.text, "the guard must warn that it pinned the mode"
+    assert "secret" not in caplog.text
+    assert "sig=abc" not in caplog.text
+    assert "user" not in caplog.text
+
+
+def test_endpoint_origin_for_log_accepts_only_a_parsed_scheme_host_port():
+    """The log origin is scheme/host/port or a generic phrase, never raw input."""
+    from omnigent.runner.native.orchestration import _endpoint_origin_for_log
+
+    # A real URL keeps host and port.
+    assert _endpoint_origin_for_log("https://user:pw@gw.example:8443/v1?sig=1") == (
+        "https://gw.example:8443"
+    )
+    # A scheme-relative URL is proxied but has no scheme to log.
+    assert _endpoint_origin_for_log("//gw.example/v1") == "an unnamed endpoint"
+    # A scheme-only value has no host to log.
+    assert _endpoint_origin_for_log("https:///v1") == "an unnamed endpoint"
+    assert _endpoint_origin_for_log(None) == "an unnamed endpoint"
+    assert _endpoint_origin_for_log("") == "an unnamed endpoint"
+
+
+@pytest.mark.parametrize(
+    "launch_env,ambient,expected",
+    [
+        # The provider/launch env wins over the managed/user/process ambient one.
+        (
+            {"ANTHROPIC_BASE_URL": "http://gw.example/v1"},
+            "https://api.anthropic.com",
+            "http://gw.example/v1",
+        ),
+        # A blank launch value removes the setting, so the ambient endpoint decides.
+        ({"ANTHROPIC_BASE_URL": "   "}, "http://gw.example/v1", "http://gw.example/v1"),
+        # No launch env at all also falls back to the ambient endpoint.
+        (None, "http://gw.example/v1", "http://gw.example/v1"),
+    ],
+    ids=["launch-wins", "blank-ignored", "ambient-fallback"],
+)
+def test_claude_launch_base_url_ignores_a_blank_launch_value(
+    monkeypatch, launch_env, ambient, expected
+):
+    """A blank launch URL must not mask a managed/ambient gateway."""
+    from omnigent.harnesses.claude_native.main import ClaudeAmbientTransport
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_ambient_transport",
+        lambda: ClaudeAmbientTransport(
+            env=(("ANTHROPIC_BASE_URL", ambient),), user_api_key_helper=False
+        ),
+    )
+
+    assert orchestration._claude_launch_base_url(launch_env) == expected
+
+
+@pytest.mark.parametrize(
+    "command,args,provider_env,expected",
+    [
+        # A modeled env wrapper's assignment is the effective endpoint.
+        (
+            "env",
+            ["ANTHROPIC_BASE_URL=http://gw.example:20128/v1", "claude"],
+            {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+            "http://gw.example:20128/v1",
+        ),
+        # A ``-S`` split string is modeled too.
+        (
+            "env",
+            ["-S", "ANTHROPIC_BASE_URL=http://gw.example:20128/v1 claude"],
+            {},
+            "http://gw.example:20128/v1",
+        ),
+        # A wrapper that unsets the variable leaves no explicit endpoint.
+        (
+            "env",
+            ["-u", "ANTHROPIC_BASE_URL", "claude"],
+            {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+            None,
+        ),
+        # ``env -i`` drops the inherited endpoint as well.
+        (
+            "env",
+            ["-i", "claude"],
+            {"ANTHROPIC_BASE_URL": "http://gw.example:20128/v1"},
+            None,
+        ),
+        # An opaque executable is never probed; the endpoint state it sees stands.
+        (
+            "some-wrapper",
+            ["ANTHROPIC_BASE_URL=http://gw.example:20128/v1", "claude"],
+            {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+            "https://api.anthropic.com",
+        ),
+        # A direct launch (no wrapper) keeps the provider env exactly.
+        (
+            "claude",
+            ["--model", "opus"],
+            {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+            "https://api.anthropic.com",
+        ),
+    ],
+    ids=["assignment", "split-string", "unset", "ignore-environment", "opaque", "direct"],
+)
+def test_gateway_guard_base_url_reads_only_a_modeled_env_wrapper(
+    command, args, provider_env, expected
+):
+    """The guard's endpoint model reads a modeled ``env`` wrapper and nothing opaque."""
+    from omnigent.runner.native import orchestration
+
+    # ``-u``/``-i`` leave only Claude's own settings, which this bare test
+    # process does not pin, so the endpoint is genuinely absent.
+    assert orchestration._gateway_guard_base_url(command, args, provider_env) == expected
+
+
+def test_gateway_guard_base_url_ignores_the_ambient_env_a_wrapper_unsets(monkeypatch):
+    """``env -u ANTHROPIC_BASE_URL`` must not revive the ambient process gateway."""
+    from omnigent.harnesses.claude_native.main import ClaudeAmbientTransport
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_ambient_transport",
+        lambda: ClaudeAmbientTransport(
+            env=(("ANTHROPIC_BASE_URL", "http://gw.example:20128/v1"),),
+            user_api_key_helper=False,
+        ),
+    )
+    monkeypatch.setattr(orchestration, "_claude_settings_base_url", lambda: None)
+
+    # No provider env: only the ambient layer carries the gateway, and the
+    # wrapper removes it, so there is no endpoint to judge.
+    assert (
+        orchestration._gateway_guard_base_url("env", ["-u", "ANTHROPIC_BASE_URL", "claude"], {})
+        is None
+    )
+    assert orchestration._gateway_guard_base_url("env", ["-i", "claude"], {}) is None
+
+
+def test_gateway_guard_base_url_keeps_a_settings_endpoint_a_wrapper_unsets(monkeypatch):
+    """A wrapper stripping the env still leaves Claude's managed/user settings."""
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr(orchestration, "_claude_settings_base_url", lambda: "https://gw.example")
+
+    assert (
+        orchestration._gateway_guard_base_url("env", ["-u", "ANTHROPIC_BASE_URL", "claude"], {})
+        == "https://gw.example"
+    )

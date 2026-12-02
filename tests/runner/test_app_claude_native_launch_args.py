@@ -19,6 +19,7 @@ import os
 import shlex
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1933,3 +1934,324 @@ def test_claude_terminal_env_keeps_a_user_api_timeout(
         assert terminal_env["API_TIMEOUT_MS"] == "600000"
     else:
         assert "API_TIMEOUT_MS" not in terminal_env
+
+
+class _LaunchEnvRecordingRegistry:
+    """Records the launched terminal spec, then stops the launch.
+
+    The launch is what the guard's choice shows up in; seeding trust and
+    launching a real TTY after it would only slow the test down.
+    """
+
+    def __init__(self) -> None:
+        """Keep one slot for the spec the launch handed the terminal."""
+        self.spec: Any = None
+
+    async def launch_required_terminal(self, **kwargs: Any) -> Any:
+        """Record the spec, then fail so the launch stops before a real TTY exists."""
+        self.spec = kwargs["spec"]
+        raise RuntimeError("stop after recording the launch spec")
+
+    def client_surface(self, _session_id: str) -> str:
+        """No launch-metadata identity is needed to observe the guard's choice."""
+        return "unknown"
+
+    def client_surface_env(self, _session_id: str) -> dict[str, str]:
+        """No launch-metadata env is needed to observe the guard's choice."""
+        return {}
+
+
+async def _no_op_forwarder(**_kwargs: Any) -> None:
+    """Stand in for the transcript forwarder; the launch fails before it matters."""
+
+
+async def _auto_create_claude_with_launch_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    harness_args: list[str],
+    harness_command: str = "claude",
+    ambient_base_url: str | None = None,
+    launch_args: list[str] | None = None,
+) -> Any:
+    """
+    Launch the auto-create path with one configured wrapper shape.
+
+    No provider config is resolved (``resolve_launch_config`` returns ``None``),
+    so the endpoint the guard can see comes from the ambient transport alone; an
+    ``env`` wrapper can then layer its own assignment on top.
+
+    :param harness_args: What ``harness.claude-native.args`` resolves to.
+    :param harness_command: What ``harness.claude-native.command`` resolves to.
+    :param ambient_base_url: An existing (managed/user/env) endpoint, e.g. a
+        public Anthropic URL or a proxy the guard already sees.
+    :param launch_args: Persisted session ``terminal_launch_args``.
+    :returns: The ``TerminalEnvSpec`` the launch handed the terminal.
+    """
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+    from omnigent.harnesses.claude_native.main import ClaudeAmbientTransport
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.session_init_protocol import (
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+
+    config_home = tmp_path / "config-home"
+    config_home.mkdir()
+    # The launch reads Claude's own ~/.claude/settings.json; point HOME at an
+    # empty dir so a developer's gateway can't leak in.
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+    for name in (
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    ambient_env = (
+        (("ANTHROPIC_BASE_URL", ambient_base_url),) if ambient_base_url is not None else ()
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_ambient_transport",
+        lambda: ClaudeAmbientTransport(env=ambient_env, user_api_key_helper=False),
+    )
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
+        _no_op_forwarder,
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command",
+        lambda *_a, **_k: harness_command,
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, cli_args, cfg=None: [*harness_args, *cli_args],
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (tmp_path / "absent-managed-settings.json",),
+    )
+    monkeypatch.setattr("omnigent.onboarding.ambient.detect_providers", list)
+    registry = _LaunchEnvRecordingRegistry()
+    with pytest.raises(RuntimeError, match="stop after recording the launch spec"):
+        await orchestration._auto_create_claude_terminal(
+            "conv_launch_shape",
+            registry,  # type: ignore[arg-type]
+            lambda _sid, _evt: None,
+            server_client=httpx.AsyncClient(
+                base_url="http://test-server",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            ),
+            session_init=RunnerSessionInitEnvelope(
+                protocol_version=2,
+                server_version="test",
+                session_id="conv_launch_shape",
+                agent_id="agent",
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=0,
+                    updated_at=0,
+                    workspace=str(tmp_path),
+                    terminal_launch_args=launch_args,
+                ),
+            ),
+            auth_token_factory=lambda: None,
+            resolve_launch_config=AsyncMock(return_value=None),
+        )
+    assert registry.spec is not None
+    return registry.spec
+
+
+async def test_gateway_guard_sees_the_wrapper_env_a_configured_wrapper_applies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A wrapper's own ``ANTHROPIC_BASE_URL`` assignment is the effective endpoint.
+
+    No provider config and no ambient base URL: the endpoint exists only as
+    ``env ANTHROPIC_BASE_URL=... claude`` in a configured wrapper. The guard must
+    read the wrapped launch's env, not just the provider config, so the launch
+    still pins the prompting mode.
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+
+    spec = await _auto_create_claude_with_launch_shapes(
+        monkeypatch,
+        tmp_path,
+        harness_command="env",
+        harness_args=["ANTHROPIC_BASE_URL=http://gw.example.test:20128/v1", "claude"],
+    )
+
+    assert claude_launch_permission_mode(spec.args) == "default", (
+        "config wrapper env was ignored, so the guarded auto launch would hang"
+    )
+
+
+async def test_gateway_guard_sees_a_configured_args_endpoint_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Configured wrapper args outrank an endpoint the guard already sees.
+
+    A public Anthropic endpoint in the ambient transport would normally leave
+    auto intact; the configured ``env`` wrapper then re-points the launch at a
+    proxy, so the classifier still cannot run and the launch must prompt instead.
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+
+    spec = await _auto_create_claude_with_launch_shapes(
+        monkeypatch,
+        tmp_path,
+        harness_command="env",
+        harness_args=["ANTHROPIC_BASE_URL=http://proxy.example.test:20128/v1", "claude"],
+        ambient_base_url="https://api.anthropic.com",
+        launch_args=["--permission-mode", "auto"],
+    )
+
+    assert claude_launch_permission_mode(spec.args) == "default"
+
+
+@pytest.mark.parametrize(
+    ("harness_command", "harness_args", "ambient_base_url", "launch_args"),
+    [
+        # A direct endpoint the wrapper sets stays as the operator chose.
+        (
+            "env",
+            ["ANTHROPIC_BASE_URL=https://api.anthropic.com", "claude"],
+            None,
+            ["--permission-mode", "auto"],
+        ),
+        # An explicit working mode on a proxied launch is respected, not replaced.
+        (
+            "env",
+            ["ANTHROPIC_BASE_URL=http://proxy.example.test:20128/v1", "claude"],
+            None,
+            ["--permission-mode", "acceptEdits"],
+        ),
+        # A non-env wrapper is opaque: its env cannot be probed, so the guard
+        # falls back to the endpoint it can see (here Anthropic) and leaves auto.
+        (
+            "some-wrapper",
+            ["ANTHROPIC_BASE_URL=http://proxy.example.test:20128/v1", "claude"],
+            "https://api.anthropic.com",
+            ["--permission-mode", "auto"],
+        ),
+    ],
+    ids=["direct-anthropic-wrapper", "explicit-mode-respected", "opaque-wrapper"],
+)
+async def test_gateway_guard_leaves_launches_it_cannot_see_at_a_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    harness_command: str,
+    harness_args: list[str],
+    ambient_base_url: str | None,
+    launch_args: list[str],
+) -> None:
+    """Only a modeled wrapper with a visible proxy changes the launch's mode."""
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+
+    spec = await _auto_create_claude_with_launch_shapes(
+        monkeypatch,
+        tmp_path,
+        harness_command=harness_command,
+        harness_args=harness_args,
+        ambient_base_url=ambient_base_url,
+        launch_args=launch_args,
+    )
+
+    assert claude_launch_permission_mode(spec.args) == launch_args[1]
+
+
+async def test_gateway_guard_respects_an_explicit_mode_from_configured_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A working mode configured in ``harness.claude-native.args`` is the effective one.
+
+    Config args run *before* the assembled launch args, so a mode there is what
+    Claude Code applies unless the session overrides it. With no session mode,
+    an appended ``default`` would win last and silently replace the operator's
+    ``acceptEdits`` — exactly the regression this pins.
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+
+    spec = await _auto_create_claude_with_launch_shapes(
+        monkeypatch,
+        tmp_path,
+        harness_command="env",
+        harness_args=[
+            "ANTHROPIC_BASE_URL=http://proxy.example.test:20128/v1",
+            "claude",
+            "--permission-mode",
+            "acceptEdits",
+        ],
+        launch_args=[],
+    )
+
+    assert claude_launch_permission_mode(spec.args) == "acceptEdits"
+    assert spec.args.count("--permission-mode") == 1, "the guard must not append a second mode"
+
+
+async def test_gateway_guard_rewrites_an_auto_mode_from_configured_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An ``auto`` only the configured wrapper carries is still overridden.
+
+    ``config auto`` + no session mode lands in auto through the proxy, so the
+    launch must prompt instead. Config args run first and are re-resolved, so
+    the override is the prompt default appended after the launch args; check
+    the mode Claude actually applies (the last one).
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+
+    spec = await _auto_create_claude_with_launch_shapes(
+        monkeypatch,
+        tmp_path,
+        harness_command="env",
+        harness_args=[
+            "ANTHROPIC_BASE_URL=http://proxy.example.test:20128/v1",
+            "claude",
+            "--permission-mode=auto",
+        ],
+        launch_args=[],
+    )
+
+    assert claude_launch_permission_mode(spec.args) == "default"
+
+
+async def test_gateway_guard_ignores_a_mode_after_claude_positional_terminator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Text after Claude's ``--`` terminator is prompt text, never the mode.
+
+    The configured wrapper ends Claude's options at ``--`` and the launch arg
+    looks like a mode, but Claude treats it as positional. No real mode is set,
+    so the guard must pin ``default`` — and can only place it as text too
+    (verified ceiling: a config-prefix terminator admits no option after it).
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+
+    spec = await _auto_create_claude_with_launch_shapes(
+        monkeypatch,
+        tmp_path,
+        harness_command="env",
+        harness_args=[
+            "ANTHROPIC_BASE_URL=http://proxy.example.test:20128/v1",
+            "claude",
+            "--",
+        ],
+        launch_args=["Reply with READY.", "--permission-mode", "acceptEdits"],
+    )
+
+    # ``acceptEdits`` sat after the terminator, so it must not be read as a mode
+    # that suppresses the guard.
+    assert claude_launch_permission_mode(spec.args) in (None, "default")
+    assert claude_launch_permission_mode(spec.args) != "acceptEdits"

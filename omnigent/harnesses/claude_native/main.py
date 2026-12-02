@@ -617,14 +617,20 @@ def _endpoint_origin(url: str) -> str:
     Reduce an endpoint URL to its scheme and host, for log lines.
 
     :param url: An endpoint URL, e.g. ``"https://user:pw@gw.example/anthropic?sig=1"``.
-    :returns: The origin only, e.g. ``"https://gw.example"``; the URL itself
-        when it has no scheme.
+    :returns: The origin only, e.g. ``"https://gw.example"``; ``"an unnamed endpoint"``
+        when the URL has no parsed scheme or host (never the input, whose
+        userinfo or query string must not reach a log line).
     """
-    parsed = urlparse(url)
-    if not parsed.scheme or not parsed.hostname:
-        return url
-    host = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
-    return f"{parsed.scheme}://{host}"
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        # A malformed authority (bad port, ``http://[bad``) parses to nothing usable.
+        return "an unnamed endpoint"
+    if not parsed.scheme or not hostname:
+        return "an unnamed endpoint"
+    return f"{parsed.scheme}://{hostname}:{port}" if port else f"{parsed.scheme}://{hostname}"
 
 
 def claude_launch_endpoint_label(claude_config: ClaudeNativeUcodeConfig | None) -> str:
