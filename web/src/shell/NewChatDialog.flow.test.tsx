@@ -45,6 +45,7 @@ vi.mock("@/hooks/useSkills", () => ({
 }));
 import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as HostWorktreesModule from "@/hooks/useHostWorktrees";
+import type * as SharingModule from "@/hooks/useSharing";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 
@@ -114,6 +115,22 @@ const PROMPT_HISTORY_KEY = "omnigent:prompt-history:conv_new";
 // The seeded working directory (from the host's persisted recent) that the
 // create body must carry through.
 const SEEDED_WORKSPACE = "/Users/corey/universe/src/foo";
+let mockCurrentUserId: string | null = null;
+// A deferred boot identity: null by default (resolves signed out immediately).
+let mockIdentityPromise: Promise<string | null> | null = null;
+let mockHomeListing:
+  | {
+      entries: {
+        name: string;
+        path: string;
+        type: string;
+        bytes: number | null;
+        modified_at: number;
+      }[];
+      truncated: boolean;
+    }
+  | undefined;
+const createHostDirectoryMock = vi.fn<(hostId: string, path: string) => Promise<string>>();
 
 // The landing screen navigates via the embed-aware routing abstraction
 // (`@/lib/routing`), not react-router directly — mock that so the create
@@ -158,8 +175,13 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
-  getCurrentUserId: vi.fn(() => null),
-  resolveIdentity: vi.fn(async () => null),
+  getCurrentUserId: () => mockCurrentUserId,
+  getIdentityStatus: () =>
+    mockIdentityPromise === null
+      ? { kind: "signedIn", userId: mockCurrentUserId }
+      : { kind: "unknown" },
+  subscribeIdentity: () => () => {},
+  resolveIdentity: () => mockIdentityPromise ?? Promise.resolve(null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
   useHosts: vi.fn(),
@@ -177,10 +199,23 @@ vi.mock("@/hooks/useAvailableAgents", () => ({
   useAvailableAgents: vi.fn(),
   prefetchAvailableAgentDetails: vi.fn(),
 }));
+// Inert by default (the server-info policy applies); a test can override the
+// live destination policy.
+let mockLiveSiblingDestinations:
+  "current_host" | "current_host_or_new_sandbox" | "any_host" | null = null;
+vi.mock("@/hooks/useSharing", async (importOriginal) => ({
+  ...(await importOriginal<typeof SharingModule>()),
+  useSiblingSessionDestinations: () => ({ data: mockLiveSiblingDestinations }),
+}));
 // The home listing is only consulted when there's no recent; the recent is
 // always set here, so keep this inert (returns no listing).
 vi.mock("@/hooks/useHostFilesystem", () => ({
-  useHostFilesystem: () => ({ data: undefined }),
+  useHostFilesystem: () => ({
+    data: mockHomeListing,
+    isPlaceholderData: false,
+  }),
+  createHostDirectory: (...args: unknown[]) =>
+    createHostDirectoryMock(...(args as [string, string])),
   // WorkspacePicker reads this on mount when the file browser opens;
   // an idle mutation keeps it inert for these tests.
   useCreateHostDirectory: () => ({ mutateAsync: vi.fn(), isPending: false }),
@@ -467,6 +502,12 @@ beforeEach(() => {
   sessionStorage.clear();
   searchParams = new URLSearchParams();
   projects = [];
+  createHostDirectoryMock.mockReset();
+  createHostDirectoryMock.mockResolvedValue("/home/claude/alice");
+  mockCurrentUserId = null;
+  mockIdentityPromise = null;
+  mockHomeListing = undefined;
+  mockLiveSiblingDestinations = null;
   vi.mocked(useHostModelOptions).mockReturnValue({
     data: [
       { id: "opus", displayName: "Opus" },
@@ -1159,6 +1200,48 @@ describe("NewChatLandingScreen in the floating panel", () => {
 });
 
 describe("NewChatLandingScreen create flow", () => {
+  it("does not show unscoped recents while identity is still pending", async () => {
+    localStorage.removeItem(RECENT_KEY);
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/legacy/other-account"] }));
+    mockHomeListing = {
+      entries: [
+        {
+          name: "projects",
+          path: "/home/claude/projects",
+          type: "directory",
+          bytes: null,
+          modified_at: 0,
+        },
+      ],
+      truncated: false,
+    };
+    let resolveBoot!: (user: string | null) => void;
+    mockIdentityPromise = new Promise<string | null>((resolve) => {
+      resolveBoot = resolve;
+    });
+
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip")).not.toHaveTextContent(
+        "other-account",
+      ),
+    );
+
+    mockCurrentUserId = "alice";
+    await act(async () => {
+      resolveBoot("alice");
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip")).not.toHaveTextContent(
+        "other-account",
+      ),
+    );
+    // Signed in with no recents of her own: the generated per-user home seeds.
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip")).toHaveTextContent("alice"),
+    );
+  });
+
   it.each([
     { provider: undefined, sourceBranch: "main", linked: false, action: "reuse" },
     { provider: undefined, sourceBranch: "master", linked: false, action: "new" },
@@ -1801,6 +1884,8 @@ describe("NewChatLandingScreen create flow", () => {
         expect.any(Object),
         project,
         expect.objectContaining({ boundAgentId: "ag_hello", reasoningEffort: null }),
+        // The viewer stayed on the create's view, so activation is allowed.
+        { activate: true },
       ),
     );
     await waitFor(() =>
@@ -3367,7 +3452,7 @@ describe("NewChatLandingScreen create flow", () => {
     expect(screen.queryByTestId("new-chat-landing-agy-skip-banner")).toBeNull();
   });
 
-  it("omits model + effort on create when the picker is untouched for claude-native", async () => {
+  it("defaults to Sonnet and high effort on create for claude-native", async () => {
     setAgents([agent({ id: "ag_native", name: "claude-native-ui", display_name: "Claude Code" })]);
     vi.mocked(authenticatedFetch).mockResolvedValueOnce({
       ok: true,
@@ -3376,9 +3461,35 @@ describe("NewChatLandingScreen create flow", () => {
 
     renderLanding();
     await waitForWorkspaceSeed();
-    // No model/effort default is forced: leaving the picker untouched omits
-    // both from the create (undefined is dropped by JSON.stringify), so Claude
-    // Code launches on its own configured model rather than a UI-forced one.
+    // A genuinely fresh Claude chat starts on Sonnet at high effort; both ride
+    // the create so the launch matches the picker on screen.
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body.model_override).toBe("sonnet");
+    expect(body.reasoning_effort).toBe("high");
+  });
+
+  it("does not seed the fresh Claude default when the catalog omits Sonnet", async () => {
+    setAgents([agent({ id: "ag_native", name: "claude-native-ui", display_name: "Claude Code" })]);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [{ id: "opus", displayName: "Opus" }],
+    } as ReturnType<typeof useHostModelOptions>);
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_native" }),
+    } as unknown as Response);
+
+    renderLanding();
+    await waitForWorkspaceSeed();
+    const picker = screen.getByTestId("new-chat-landing-agent-select");
+    // Nothing seeds when the effective catalog can't show Sonnet, so the
+    // create omits the override rather than sending an unshown model.
+    expect(picker).toHaveAccessibleName(/Claude Code/);
+    expect(picker).not.toHaveTextContent("Effort");
     typeMessage("go");
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
 
@@ -4041,6 +4152,396 @@ describe("NewChatLandingScreen create flow", () => {
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string).agent_id).toBe("ag_hello");
+  });
+
+  it("creates a generated default directory before the optimistic conversation", async () => {
+    localStorage.removeItem(RECENT_KEY);
+    mockCurrentUserId = "alice";
+    mockHomeListing = {
+      entries: [
+        {
+          name: "projects",
+          path: "/home/claude/projects",
+          type: "directory",
+          bytes: null,
+          modified_at: 0,
+        },
+      ],
+      truncated: false,
+    };
+    beginLocalConversationMock.mockReturnValue({
+      tempConvId: "temp:1234567890abcdef1234567890abcdef",
+      pendingMsgTempId: "pend_1",
+      createToken: "1234567890abcdef1234567890abcdef",
+    });
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("alice"),
+    );
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalledTimes(1));
+    expect(createHostDirectoryMock).toHaveBeenCalledWith("host_1", "/home/claude/alice");
+    // The directory must exist before anything optimistic is shown, so a
+    // failed create can't leave a provisional conversation behind.
+    expect(createHostDirectoryMock.mock.invocationCallOrder[0]).toBeLessThan(
+      beginLocalConversationMock.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it.each([false, true])(
+    "does not redirect after leaving while directory creation is pending (unmounted: %s)",
+    async (unmounted) => {
+      localStorage.removeItem(RECENT_KEY);
+      mockCurrentUserId = "alice";
+      mockHomeListing = {
+        entries: [
+          {
+            name: "projects",
+            path: "/home/claude/projects",
+            type: "directory",
+            bytes: null,
+            modified_at: 0,
+          },
+        ],
+        truncated: false,
+      };
+      let finishDirectory!: (path: string) => void;
+      createHostDirectoryMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishDirectory = resolve;
+          }),
+      );
+      beginLocalConversationMock.mockReturnValue({
+        tempConvId: "temp:1234567890abcdef1234567890abcdef",
+        pendingMsgTempId: "pend_1",
+        createToken: "1234567890abcdef1234567890abcdef",
+      });
+      vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+      const initialLocation = window.location.href;
+      try {
+        renderLanding();
+        await waitFor(() =>
+          expect(screen.getByTestId("new-chat-landing-workspace-chip")).toHaveTextContent("alice"),
+        );
+        typeMessage("go");
+        fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+        await waitFor(() => expect(createHostDirectoryMock).toHaveBeenCalledTimes(1));
+        window.history.pushState({}, "", "/c/other");
+        if (unmounted) cleanup();
+        await act(async () => {
+          finishDirectory("/home/claude/alice");
+        });
+        await waitFor(() => expect(hydrateLocalConversationMock).toHaveBeenCalled());
+        expect(navigateMock).not.toHaveBeenCalled();
+      } finally {
+        window.history.replaceState({}, "", initialLocation);
+      }
+    },
+  );
+
+  it("does not activate the optimistic conversation when the view left during the preflight", async () => {
+    // The generated-directory preflight awaits, so a viewer can move to another
+    // session before the optimistic conversation exists. Creating it still
+    // hydrates the backend session, but it must not become the store's active
+    // conversation (which would paint a phantom chat on the screen they moved to).
+    localStorage.removeItem(RECENT_KEY);
+    mockCurrentUserId = "alice";
+    mockHomeListing = {
+      entries: [
+        {
+          name: "projects",
+          path: "/home/claude/projects",
+          type: "directory",
+          bytes: null,
+          modified_at: 0,
+        },
+      ],
+      truncated: false,
+    };
+    let finishDirectory!: (path: string) => void;
+    createHostDirectoryMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishDirectory = resolve;
+        }),
+    );
+    beginLocalConversationMock.mockReturnValue({
+      tempConvId: "temp:1234567890abcdef1234567890abcdef",
+      pendingMsgTempId: "pend_1",
+      createToken: "1234567890abcdef1234567890abcdef",
+    });
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    const initialLocation = window.location.href;
+    try {
+      renderLanding();
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-workspace-chip")).toHaveTextContent("alice"),
+      );
+      typeMessage("go");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(createHostDirectoryMock).toHaveBeenCalledTimes(1));
+      window.history.pushState({}, "", "/c/other");
+      await act(async () => {
+        finishDirectory("/home/claude/alice");
+      });
+      await waitFor(() =>
+        expect(beginLocalConversationMock).toHaveBeenCalledWith(
+          "go",
+          [],
+          expect.any(Object),
+          undefined,
+          expect.any(Object),
+          { activate: false },
+        ),
+      );
+      await waitFor(() => expect(hydrateLocalConversationMock).toHaveBeenCalled());
+      expect(navigateMock).not.toHaveBeenCalled();
+    } finally {
+      window.history.replaceState({}, "", initialLocation);
+    }
+  });
+
+  it("keeps a newer parked draft when a create fails after the view left", async () => {
+    // The submit spent the parked draft; another visit parked its own while
+    // this create was in flight. A late failure must not overwrite it with the
+    // old create's text.
+    let finishCreate!: (response: Response) => void;
+    vi.mocked(authenticatedFetch).mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finishCreate = resolve;
+      }),
+    );
+    renderLanding();
+    await waitForWorkspaceSeed();
+    typeMessage("the failed create");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalledTimes(1));
+    // Leave the landing; the submit spent the parked draft.
+    cleanup();
+    // Another visit parks a newer draft in the same scope.
+    renderLanding();
+    typeMessage("a newer draft");
+    cleanup();
+    await act(async () => {
+      finishCreate({
+        ok: false,
+        status: 503,
+        json: async () => ({ detail: "host unavailable" }),
+      } as unknown as Response);
+    });
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("a newer draft");
+  });
+
+  it("clears generated-directory provenance when the sibling placement policy replaces it", async () => {
+    // Under an any-host policy a sibling visit can seed a generated per-user
+    // directory on another host (no recent there). The policy then pins runs
+    // to the source host, replacing the folder; the generated provenance must
+    // not survive, or the create would create a directory for the source's
+    // existing checkout as if it were a generated default.
+    localStorage.removeItem(RECENT_KEY);
+    mockCurrentUserId = "alice";
+    mockHomeListing = {
+      entries: [
+        {
+          name: "projects",
+          path: "/home/claude/projects",
+          type: "directory",
+          bytes: null,
+          modified_at: 0,
+        },
+      ],
+      truncated: false,
+    };
+    mockLiveSiblingDestinations = "any_host";
+    setHosts([host({ host_id: "host_other", name: "other" }), host()]);
+    searchParams = new URLSearchParams("sibling=source");
+    vi.mocked(authenticatedFetch).mockImplementation(
+      async (url) =>
+        new Response(
+          JSON.stringify(
+            String(url).startsWith("/v1/sessions/source?")
+              ? {
+                  id: "source",
+                  title: "Source",
+                  host_id: "host_1",
+                  workspace: "/work/source",
+                  agent_id: "ag_hello",
+                  permission_level: 4,
+                  labels: {},
+                  items: [],
+                }
+              : { id: "conv_new" },
+          ),
+        ),
+    );
+    renderLanding([], { sibling_sessions: true });
+    // Switch to the other host (no recents) so a generated default seeds.
+    await screen.findByTestId("new-chat-landing-host-chip");
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_other"));
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip")).toHaveTextContent("alice"),
+    );
+    // Leaving parks the draft; the visit reopens under the pinned policy.
+    cleanup();
+    mockLiveSiblingDestinations = "current_host";
+    renderLanding([], { sibling_sessions: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip")).toHaveAccessibleName(
+        "Working directory: /work/source",
+      ),
+    );
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() =>
+      expect(
+        vi
+          .mocked(authenticatedFetch)
+          .mock.calls.some(([url, init]) => url === "/v1/sessions" && init?.method === "POST"),
+      ).toBe(true),
+    );
+    expect(createHostDirectoryMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves generated-directory provenance across a remount", async () => {
+    localStorage.removeItem(RECENT_KEY);
+    mockCurrentUserId = "root";
+    mockHomeListing = {
+      entries: [
+        {
+          name: "projects",
+          path: "/home/claude/projects",
+          type: "directory",
+          bytes: null,
+          modified_at: 0,
+        },
+      ],
+      truncated: false,
+    };
+
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("root"),
+    );
+    cleanup();
+
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    renderLanding();
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalledTimes(1));
+    expect(createHostDirectoryMock).toHaveBeenCalledWith("host_1", "/home/claude/root");
+  });
+
+  it.each(["cancel", "select"] as const)(
+    "keeps generated provenance only when the folder browser action is %s",
+    async (action) => {
+      localStorage.removeItem(RECENT_KEY);
+      mockCurrentUserId = "alice";
+      mockHomeListing = {
+        entries: [
+          {
+            name: "projects",
+            path: "/home/claude/projects",
+            type: "directory",
+            bytes: null,
+            modified_at: 0,
+          },
+        ],
+        truncated: false,
+      };
+      vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+
+      renderLanding();
+      const workspace = screen.getByTestId("new-chat-landing-workspace-chip");
+      await waitFor(() => expect(workspace).toHaveTextContent("alice"));
+      fireEvent.click(workspace);
+      fireEvent.click(screen.getByTestId("new-chat-landing-workspace-open-folder"));
+      fireEvent.click(screen.getByTestId(`workspace-picker-${action}`));
+      await waitFor(() => expect(screen.queryByTestId("workspace-picker")).toBeNull());
+      expect(workspace).toHaveTextContent("alice");
+      typeMessage("go");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+      await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalledTimes(1));
+      if (action === "cancel") {
+        expect(createHostDirectoryMock).toHaveBeenCalledWith("host_1", "/home/claude/alice");
+      } else {
+        expect(createHostDirectoryMock).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("does not create a directory for a recent workspace", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+
+    renderLanding();
+    await waitForWorkspaceSeed();
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalledTimes(1));
+    expect(createHostDirectoryMock).not.toHaveBeenCalled();
+  });
+
+  it("does not create a session when generated-directory creation fails", async () => {
+    localStorage.removeItem(RECENT_KEY);
+    mockCurrentUserId = "alice";
+    mockHomeListing = {
+      entries: [
+        {
+          name: "projects",
+          path: "/home/claude/projects",
+          type: "directory",
+          bytes: null,
+          modified_at: 0,
+        },
+      ],
+      truncated: false,
+    };
+    createHostDirectoryMock.mockRejectedValueOnce(new Error("permission denied"));
+
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("alice"),
+    );
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-error").textContent).toContain(
+        "permission denied",
+      ),
+    );
+    expect(vi.mocked(authenticatedFetch)).not.toHaveBeenCalled();
+    expect(beginLocalConversationMock).not.toHaveBeenCalled();
+    expect(navigateMock).not.toHaveBeenCalled();
   });
 });
 

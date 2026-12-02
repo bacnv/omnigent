@@ -4,6 +4,7 @@ import { writeLastHarness } from "./harnessPreferences";
 import { getOmnigentServerIdentity } from "./host";
 import { writeLastHostChoice, writeLastSandboxProvider } from "./hostPreferences";
 import { getCurrentUserId } from "./identity";
+import { recentWorkspacesStorageKey } from "@/hooks/useRecentWorkspaces";
 import { writeHarnessOption } from "./modePreferences";
 import {
   getNewChatPickerCacheKey,
@@ -434,9 +435,11 @@ describe("directory and permission previews", () => {
   });
 
   it("invalidates a directory after another tab chooses a different recent folder", () => {
-    localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/work/repo"] }));
+    // Recents are viewer-scoped; the signed-in viewer's list drives the signature.
+    const recentsKey = recentWorkspacesStorageKey("user-a@example.test");
+    localStorage.setItem(recentsKey, JSON.stringify({ host_1: ["/work/repo"] }));
     writeNewChatWorkspaceCache(key, workspace);
-    localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/work/other"] }));
+    localStorage.setItem(recentsKey, JSON.stringify({ host_1: ["/work/other"] }));
     expect(readNewChatWorkspaceCache(key)).toBeNull();
   });
 

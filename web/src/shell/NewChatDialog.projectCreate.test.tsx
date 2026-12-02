@@ -123,6 +123,8 @@ vi.mock("@/store/chatStore", () => ({
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
   getCurrentUserId: vi.fn(() => null),
+  getIdentityStatus: () => ({ kind: "signedIn", userId: null }),
+  subscribeIdentity: () => () => {},
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/components/ui/toast", async (importOriginal) => ({

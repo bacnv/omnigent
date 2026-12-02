@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { useRecentWorkspaces } from "./useRecentWorkspaces";
+import { recentWorkspacesStorageKey, useRecentWorkspaces } from "./useRecentWorkspaces";
 
 const RECENT_KEY = "omnigent:recent-workspaces";
 
@@ -74,5 +74,45 @@ describe("useRecentWorkspaces", () => {
     act(() => result.current.addRecent("/a"));
     expect(result.current.recent).toEqual([]);
     expect(localStorage.getItem(RECENT_KEY)).toBeNull();
+  });
+
+  it("keeps each viewer's recents apart on the same host", () => {
+    localStorage.setItem(
+      recentWorkspacesStorageKey("alice@example.test"),
+      JSON.stringify({ host_1: ["/home/alice/repo"] }),
+    );
+    const alice = renderHook(() => useRecentWorkspaces("host_1", "alice@example.test"));
+    const bob = renderHook(() => useRecentWorkspaces("host_1", "bob@example.test"));
+
+    // Bob never sees Alice's folder, and his write lands in his own list.
+    expect(bob.result.current.recent).toEqual([]);
+    act(() => bob.result.current.addRecent("/home/bob/repo"));
+    expect(alice.result.current.recent).toEqual(["/home/alice/repo"]);
+  });
+
+  it("never adopts unscoped recents after a viewer signs in", () => {
+    // Entries written before identity scoping have unknown provenance: another
+    // account may have used this browser. They stay anonymous-only.
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/srv/anonymous"] }));
+    const { result } = renderHook(() => useRecentWorkspaces("host_1", "alice@example.test"));
+    expect(result.current.recent).toEqual([]);
+  });
+
+  it("keeps anonymous local use on the shared unscoped list", () => {
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/srv/local"] }));
+    const { result } = renderHook(() => useRecentWorkspaces("host_1", "local"));
+    expect(result.current.recent).toEqual(["/srv/local"]);
+    act(() => result.current.addRecent("/srv/new"));
+    expect(JSON.parse(localStorage.getItem(RECENT_KEY)!)).toEqual({
+      host_1: ["/srv/new", "/srv/local"],
+    });
+  });
+
+  it("reads the shared list when the caller leaves the viewer unresolved", () => {
+    // The default viewer reads identity synchronously; a caller passing
+    // `undefined` gets the same list until it knows the account.
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/srv/shared"] }));
+    const { result } = renderHook(() => useRecentWorkspaces("host_1", undefined));
+    expect(result.current.recent).toEqual(["/srv/shared"]);
   });
 });

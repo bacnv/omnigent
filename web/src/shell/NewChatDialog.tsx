@@ -136,7 +136,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { MenuItem } from "@/components/ui/menu-item";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
+import {
+  authenticatedFetch,
+  getCurrentUserId,
+  getIdentityStatus,
+  resolveIdentity,
+  subscribeIdentity,
+} from "@/lib/identity";
 import { backgroundSessionTitlesRequestHeaders } from "@/lib/backgroundSessionTitlesPreferences";
 import { timezoneRequestHeaders } from "@/lib/timezones";
 import { composerContextToLabels } from "@/lib/composerContextAdapters";
@@ -221,7 +227,13 @@ import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { DesktopWindowContext, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MODEL_PICKER_KEYS, useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
 import { CliCommandBlock, renderTextWithInlineCode } from "./CliCommandBlock";
-import { isHostAbsolutePath, isNavigablePath } from "./WorkspacePicker";
+import {
+  isHostAbsolutePath,
+  isNavigablePath,
+  isWindowsDrivePath,
+  joinPath,
+  parentOf,
+} from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import { RecentWorkspaceList } from "./RecentWorkspaceList";
 import {
@@ -382,7 +394,11 @@ import { useRecentHarnesses } from "@/hooks/useRecentHarnesses";
 import { useRecentWorkspaces } from "@/hooks/useRecentWorkspaces";
 import { useDirectorySessions } from "@/hooks/useDirectorySessions";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
-import { useHostFilesystem, type HostFilesystemEntry } from "@/hooks/useHostFilesystem";
+import {
+  createHostDirectory,
+  useHostFilesystem,
+  type HostFilesystemEntry,
+} from "@/hooks/useHostFilesystem";
 import {
   matchWorktree,
   useHostWorktrees,
@@ -1095,6 +1111,14 @@ export function matchSkillInvocation(
   return match && { name: match.command.slice(1), args: match.args };
 }
 
+/** Build a workspace path only for a username safe to use as one folder component. */
+export function defaultUserWorkspace(home: string, username: string): string | null {
+  if (!isHostAbsolutePath(home)) return null;
+  const user = username.trim();
+  if (user !== username || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(user)) return null;
+  return joinPath(home.replace(/\/+$/, "") || "/", user);
+}
+
 /**
  * Derive a host's home directory from a listing of its home contents.
  *
@@ -1110,6 +1134,7 @@ export function matchSkillInvocation(
 export function deriveHomeDir(entries: HostFilesystemEntry[]): string | null {
   const first = entries[0];
   if (!first) return null;
+  if (isWindowsDrivePath(first.path)) return parentOf(first.path);
   const slash = first.path.lastIndexOf("/");
   if (slash < 0) return null;
   return slash === 0 ? "/" : first.path.slice(0, slash);
@@ -1193,6 +1218,12 @@ function visibleModelLabel(label: string): string {
 
 const EMPTY_HARNESS_TRIGGER_DETAILS: readonly { label: string; value: string }[] = [];
 type ModelCatalogAvailability = "available" | "unavailable" | "unknown";
+
+// Fresh Claude chat defaults (FDP policy): Sonnet at high effort. Only seeded
+// when the effective catalog lists the model, so the picker and the create
+// agree; any stored, project, remembered, routing, or draft choice wins.
+const FRESH_CLAUDE_MODEL = "sonnet";
+const FRESH_CLAUDE_EFFORT = "high";
 
 // Harness icon kinds preferred for the picker's inline list, in display order.
 // A deployment that seeds none of these (OMNIGENT_SEEDED_AGENTS) backfills the
@@ -2159,6 +2190,7 @@ interface LandingDraft {
   sandboxProfile: SandboxProfileSelection | null;
   sandboxRepoSelections: LastSandboxRepo[];
   workspace: string;
+  workspaceWasDefaulted: boolean;
   branchName: string;
   autoSeededBranch: string;
   permissionMode: string;
@@ -2429,21 +2461,31 @@ function NewChatLandingContent({
   const projectParam = projectHomeName ?? searchParams.get("project") ?? "";
   // The project home keeps its board in view, so starting a session stays put.
   const onProjectHome = projectHomeName !== undefined;
-  const [cacheUser, setCacheUser] = useState(getCurrentUserId);
+  const [currentUserId, setCurrentUserId] = useState<string | null | undefined>(() => {
+    const user = getCurrentUserId();
+    const status = getIdentityStatus();
+    return user ?? (status.kind === "signedIn" || status.kind === "signedOut" ? null : undefined);
+  });
   useEffect(() => {
-    if (cacheUser !== null) return;
+    if (currentUserId !== undefined) return;
     let cancelled = false;
-    // Share the boot identity probe; never read another account's preview.
-    void resolveIdentity().then((user) => {
-      if (!cancelled) setCacheUser(user);
-    });
+    const update = (user: string | null) => {
+      // A transport failure does not establish that the viewer is anonymous.
+      if (!cancelled && (user !== null || getIdentityStatus().kind !== "unreachable")) {
+        setCurrentUserId(user);
+      }
+    };
+    const unsubscribe = subscribeIdentity(() => update(getCurrentUserId()));
+    void resolveIdentity().then(update);
     return () => {
       cancelled = true;
+      unsubscribe();
     };
-  }, [cacheUser]);
+  }, [currentUserId]);
+  const resolvedUserId = currentUserId === undefined ? null : currentUserId;
   const pickerCacheKey = getNewChatPickerCacheKey(
     siblingSourceId ? `sibling:${siblingSourceId}` : projectParam,
-    cacheUser,
+    resolvedUserId,
   );
   // Snapshot once per scope: editing a cached menu changes the saved preferences.
   const cachedPickerOptions = useMemo(
@@ -3014,6 +3056,10 @@ function NewChatLandingContent({
       if (siblingDestinationPolicy === "current_host") setSandboxSelected(false);
       setSelectedHostId(siblingSource.hostId ?? null);
       setWorkspace(siblingSource.workspace ?? "");
+      // The upstream policy replaced the folder: a generated (possibly not yet
+      // existing) default is no longer what this create uses.
+      workspaceFromConfigRef.current = false;
+      workspaceWasDefaultedRef.current = false;
     }
   }, [
     info,
@@ -3031,6 +3077,7 @@ function NewChatLandingContent({
   // exact config value counts as explicit and is SENT with the create.
   const agentFromConfigRef = useRef<boolean>(restoredDraft?.agentFromConfig ?? false);
   const workspaceFromConfigRef = useRef<boolean>(restoredDraft?.workspaceFromConfig ?? false);
+  const workspaceWasDefaultedRef = useRef<boolean>(restoredDraft?.workspaceWasDefaulted ?? false);
   const [branchName, setBranchName] = useState<string>(() => restoredDraft?.branchName ?? "");
   // Branch the worktree-default effect auto-seeded (empty = none), so it can
   // retract its own seed when the default turns off. In the preserved draft so
@@ -3238,6 +3285,7 @@ function NewChatLandingContent({
     costControlMode,
     agentFromConfig: agentFromConfigRef.current,
     workspaceFromConfig: workspaceFromConfigRef.current,
+    workspaceWasDefaulted: workspaceWasDefaultedRef.current,
   };
   useEffect(() => {
     // Re-set on setup so StrictMode's setup→cleanup→setup double-invoke
@@ -3255,7 +3303,11 @@ function NewChatLandingContent({
     };
   }, [draftState, siblingSourceId]);
 
-  const { recent, addRecent } = useRecentWorkspaces(selectedHostId);
+  // Do not read or write the unscoped recents while the viewer is unknown.
+  const { recent, addRecent } = useRecentWorkspaces(
+    currentUserId === undefined ? null : selectedHostId,
+    resolvedUserId,
+  );
   const { addRecentHarness } = useRecentHarnesses();
 
   const allHosts = hosts ?? [];
@@ -3388,6 +3440,7 @@ function NewChatLandingContent({
     setPendingRepoUrl("");
     agentFromConfigRef.current = false;
     workspaceFromConfigRef.current = false;
+    workspaceWasDefaultedRef.current = false;
     seededHostRef.current = null;
     worktreeSeededForRef.current = null;
     setPickerEdits(null);
@@ -3439,6 +3492,7 @@ function NewChatLandingContent({
       setSelectedHostId(null);
       setWorkspace("");
       workspaceFromConfigRef.current = false;
+      workspaceWasDefaultedRef.current = false;
       seededHostRef.current = null;
       return;
     }
@@ -3535,10 +3589,16 @@ function NewChatLandingContent({
   // falls through to the global one, then to blank (fork from current branch).
   const projectBaseBranch = storedProjectConfig?.base_branch?.trim() || null;
 
-  // The path the once-per-host auto-seed WOULD land on: the most-recent path,
-  // else the derived home. Exposed as a memo so we can probe its repo for
-  // worktrees before committing to it (see the fork-fresh redirect below).
-  const autoSeedCandidate = useMemo(() => recent[0] ?? derivedHome ?? null, [recent, derivedHome]);
+  // Fork-fresh applies only to an existing recent workspace. A generated
+  // per-user fallback may not exist yet and is intentionally a plain workspace.
+  const userDir = useMemo(
+    () => (derivedHome == null ? null : defaultUserWorkspace(derivedHome, currentUserId ?? "")),
+    [derivedHome, currentUserId],
+  );
+  // The path the once-per-host auto-seed WOULD land on, exposed as a memo so we
+  // can probe its repo for worktrees before committing to it (see the
+  // fork-fresh redirect below).
+  const autoSeedCandidate = useMemo(() => recent[0] ?? null, [recent]);
   // "Fork fresh from default": when the project defines a default base branch,
   // a fresh new-chat must NOT silently continue in the last-used worktree — it
   // should fork a new branch off that default. The auto-seed can land on a
@@ -3589,27 +3649,29 @@ function NewChatLandingContent({
     autoSeedCandidate,
   ]);
 
-  // Seed the working directory once per host, into an empty field only, so an
-  // explicit pick isn't clobbered. Prefer the most-recent path; else the
-  // derived home (which can arrive a render later, hence the dep). Holds
-  // off while a project prefill is deciding on a workspace of its own.
+  // Seed once per host without replacing project or explicit choices:
+  // recent workspace, else a safely generated <home>/<user>, else home.
   useEffect(() => {
-    if (!prefillSettled) return;
-    if (selectedHostId === null) return;
+    if (!prefillSettled || sandboxSelected || selectedHostId === null) return;
     if (seededHostRef.current === selectedHostId) return;
-    if (autoSeedCandidate === null) return;
+    // Wait for identity before choosing the generated fallback, so a pending
+    // probe can't seed the bare home and lock the once-per-host guard.
+    if (currentUserId === undefined) return;
     // Fork-fresh redirect pending: wait for the probe rather than seeding the
     // wrong path (and locking the once-per-host guard).
     if (forkFreshMainPath === undefined) return;
 
     const didForkFresh = forkFreshMainPath !== null;
-    const candidate = didForkFresh ? forkFreshMainPath : autoSeedCandidate;
+    const candidate = didForkFresh ? forkFreshMainPath : (recent[0] ?? userDir ?? derivedHome);
+    if (!candidate) return;
     seededHostRef.current = selectedHostId;
     // Seed into an empty field only, so a config-supplied (or explicitly
     // picked) workspace isn't clobbered.
     const seededWorkspace = workspace === "";
     if (seededWorkspace) {
       workspaceFromConfigRef.current = false;
+      workspaceWasDefaultedRef.current =
+        !didForkFresh && recent[0] == null && candidate === userDir;
       setWorkspace((current) => current || candidate);
     }
     // Fork fresh only when we actually seeded the redirect AND no branch is set
@@ -3628,8 +3690,12 @@ function NewChatLandingContent({
     }
   }, [
     selectedHostId,
-    autoSeedCandidate,
+    recent,
+    userDir,
+    derivedHome,
+    currentUserId,
     prefillSettled,
+    sandboxSelected,
     forkFreshMainPath,
     workspace,
     branchName,
@@ -3681,6 +3747,7 @@ function NewChatLandingContent({
       ? rememberedHarnessResolution
       : null;
   const pendingAgentAllowedOnTarget = !sandboxSelected || bundleWorkspacesSupported;
+  const defaultClaudeAgentId = agentList.find((a) => a.name === "claude-native-ui")?.id;
   const defaultEffectiveAgentId =
     pickedAgentId === PENDING_AGENT_ID && pendingAgent !== null && pendingAgentAllowedOnTarget
       ? PENDING_AGENT_ID
@@ -3691,8 +3758,10 @@ function NewChatLandingContent({
           : (agentsLoading || prefillConfig === undefined) &&
               agentList.some((agent) => agent.id === cachedPickerOptions?.agent.id)
             ? cachedPickerOptions!.agent.id
-            : // No remembered pick: use the configured default, else the first agent.
+            : // No remembered pick: the deployment's configured default, then
+              // FDP's claude-native-ui, then the first agent offered.
               (agentList.find((agent) => agent.name === curation.defaultAgentName)?.id ??
+              defaultClaudeAgentId ??
               agentList[0]?.id ??
               null);
   const effectiveAgentId = automaticHarnessFallback?.candidate?.value.id ?? defaultEffectiveAgentId;
@@ -3825,7 +3894,7 @@ function NewChatLandingContent({
     previewSandboxProvider,
     previewHarness,
     effectiveAgentId,
-    cacheUser,
+    resolvedUserId,
     sandboxSelected,
   );
   // Only harness rows gray out; agents can switch brains, so the submit check blocks them.
@@ -3841,7 +3910,7 @@ function NewChatLandingContent({
     useSandboxUnsupportedAgents(
       previewSandboxProvider,
       sandboxPreviewEntries,
-      cacheUser,
+      resolvedUserId,
       sandboxPreviewsOffered,
     );
   const sandboxBlockedReasons = useMemo(
@@ -4036,10 +4105,16 @@ function NewChatLandingContent({
           : (claudeModelOptions.find((m) => m.id === pickedModel)?.displayName ??
               defaultModelLabel(claudeModelOptions)),
       );
-      // Routing owns effort per turn, so the summary shows an em-dash.
+      // Hide effort while the catalog is pending; a resolved (or failed)
+      // catalog still shows the effort the create will send.
+      const claudeCatalogFailed = sandboxSelected
+        ? Boolean(sandboxCatalogError || sandboxDefaultCatalogError)
+        : hostClaudeModelsError != null;
       const effortValue = routingOn
         ? EFFORT_UNAVAILABLE_PLACEHOLDER
-        : normalizeEffortLabel(pickedEffort);
+        : claudeModelOptions.length > 0 || claudeCatalogFailed
+          ? normalizeEffortLabel(pickedEffort)
+          : "";
       const permissionValue =
         CLAUDE_NATIVE_PERMISSION_MODES.find((m) => m.value === permissionMode)?.label ??
         permissionMode;
@@ -4133,6 +4208,10 @@ function NewChatLandingContent({
     routingOn,
     pickedModel,
     claudeModelOptions,
+    sandboxSelected,
+    sandboxCatalogError,
+    sandboxDefaultCatalogError,
+    hostClaudeModelsError,
     codexModelOptions,
     piModelOptions,
     pickedEffort,
@@ -4853,24 +4932,36 @@ function NewChatLandingContent({
         resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
       );
       // The model + effort picker remembers its own last pick (same per-harness
-      // snapshot the mode knob uses), validated against the current vocab. With
-      // nothing stored (or a retired id) it resolves to "" — unselected, so the
-      // create omits the override and Claude Code uses its own configured model.
+      // snapshot the mode knob uses), validated against the current vocab. A
+      // genuinely fresh Claude chat — nothing stored for this harness and no
+      // carried draft — starts on Sonnet at high effort. An explicitly stored
+      // value, including a stored empty "", still wins, so a user who chose the
+      // harness default keeps it. The fresh pick only applies once the
+      // effective catalog lists that exact model, so display and submit agree.
+      const freshClaudeModel = claudeModelOptions.some((m) => m.id === FRESH_CLAUDE_MODEL)
+        ? FRESH_CLAUDE_MODEL
+        : "";
       setPickedModel(
         projectSeed(claudeModelOptions) ??
-          (!storedRoutingOn &&
-          stored.model != null &&
-          claudeModelOptions.some((m) => m.id === stored.model)
-            ? stored.model
-            : ""),
+          (storedRoutingOn
+            ? ""
+            : "model" in stored
+              ? (claudeModelOptions.find((m) => m.id === stored.model)?.id ?? "")
+              : restoredDraft?.pickedAgentId === effectiveAgentId
+                ? restoredDraft.pickedModel
+                : freshClaudeModel),
       );
       seedEffort(
         projectEffortSeed(claudeModelOptions, ""),
-        !storedRoutingOn &&
-          stored.effort != null &&
-          CLAUDE_NATIVE_EFFORTS.some((e) => e.value === stored.effort)
-          ? stored.effort
-          : "",
+        storedRoutingOn
+          ? ""
+          : "effort" in stored
+            ? (CLAUDE_NATIVE_EFFORTS.find((e) => e.value === stored.effort)?.value ?? "")
+            : restoredDraft?.pickedAgentId === effectiveAgentId
+              ? restoredDraft.pickedEffort
+              : freshClaudeModel === ""
+                ? ""
+                : FRESH_CLAUDE_EFFORT,
       );
     } else if (supportsApprovalMode) {
       setBypassSandbox(
@@ -4908,11 +4999,33 @@ function NewChatLandingContent({
       );
     } else if (supportsCursorMode) {
       setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
+      setPickedModel("");
+      setPickedEffort("");
     } else if (supportsAgySkipPermissions) {
       setAgySkipMode(resolve(AGY_NATIVE_SKIP_MODES, AGY_NATIVE_DEFAULT_SKIP_MODE));
+      setPickedModel("");
+      setPickedEffort("");
     } else if (supportsDevinPermission) {
       setDevinPermissionMode(
         resolve(DEVIN_NATIVE_PERMISSION_MODES, DEVIN_NATIVE_DEFAULT_PERMISSION_MODE),
+      );
+      // Devin has its own model families; the shared state must carry Devin's
+      // own remembered pick, never one another harness seeded.
+      const devinFusion = fusionOption(devinModelOptions)?.fusion;
+      setPickedModel(
+        devinFusion && isFusionModelUid(stored.model)
+          ? currentFusionCombo(devinFusion, stored.model ?? "").modelUid
+          : (devinModelOptions.find((m) => m.id === stored.model)?.id ?? ""),
+      );
+      setPickedEffort(
+        selectedNativeHarness === "devin-native" &&
+          stored.effort != null &&
+          codexEffortLevelsForModel(
+            devinModelOptions,
+            stored.model || devinModelOptions.find((m) => m.isDefault)?.id,
+          ).includes(stored.effort)
+          ? stored.effort
+          : "",
       );
     }
     // Reseed on harness, host-catalog, and async project model/effort or
@@ -4923,6 +5036,7 @@ function NewChatLandingContent({
     selectedNativeHarness,
     claudeModelOptions,
     codexModelOptions,
+    devinModelOptions,
     piModelOptions,
     projectDefaultModel,
     projectDefaultEffort,
@@ -5176,6 +5290,11 @@ function NewChatLandingContent({
     _setCostControlMode(isAutoHarness(inherited) ? "on" : null);
   }, [curationRejectedTheRememberedPick, effectiveAgentId]);
   const workspaceTrimmed = workspace.trim();
+  const setWorkspaceExplicit = useCallback((path: string) => {
+    workspaceFromConfigRef.current = false;
+    workspaceWasDefaultedRef.current = false;
+    setWorkspace(path);
+  }, []);
   const workspaceValid = isValidWorkspace(workspace);
   const isCloudHost =
     sandboxSelected || (selectedHost?.name?.toLowerCase().includes("cloud") ?? false);
@@ -5384,6 +5503,7 @@ function NewChatLandingContent({
         // Config-sourced seed into an empty slot (locationStep only ever
         // writes the config workspace); idempotent under a re-run.
         workspaceFromConfigRef.current = true;
+        workspaceWasDefaultedRef.current = false;
         return writes.workspace!;
       });
     }
@@ -6124,6 +6244,7 @@ function NewChatLandingContent({
     setWorkspace(hostId === siblingSource?.hostId ? (siblingSource.workspace ?? "") : "");
     if (siblingSourceId) setBranchName("");
     workspaceFromConfigRef.current = false;
+    workspaceWasDefaultedRef.current = false;
     seededHostRef.current = null;
   }
 
@@ -6144,6 +6265,7 @@ function NewChatLandingContent({
     setSelectedHostId(null);
     setWorkspace("");
     workspaceFromConfigRef.current = false;
+    workspaceWasDefaultedRef.current = false;
     seededHostRef.current = null;
   }
 
@@ -6279,7 +6401,8 @@ function NewChatLandingContent({
       restoreFiles(returnedDraft.files);
       // Merged tags, so recovered tokens still expand to their own targets.
       if (returnedDraft.mentions) resetMentions(returnedDraft.mentions);
-    } else {
+    } else if (draftState.draft === null) {
+      // A newer parked draft wins over the failed submission.
       writeLandingDraft(draftState, returnedDraft);
     }
   }
@@ -6368,6 +6491,15 @@ function NewChatLandingContent({
       trackClick("new_chat.start_session", "button");
       if (sandboxRepoSelections.length > 0) {
         writeLastSandboxRepos(sandboxRepoSelections);
+      }
+      if (!sandboxSelected && selectedHostId && workspaceWasDefaultedRef.current) {
+        try {
+          await createHostDirectory(selectedHostId, workspaceTrimmed);
+        } catch (dirErr: unknown) {
+          if (!(dirErr instanceof Error && dirErr.message === "directory already exists")) {
+            throw dirErr;
+          }
+        }
       }
       const trimmedBranch = branchName.trim();
       const composerContextLabels = composerContextToLabels(composerContextState);
@@ -6634,33 +6766,50 @@ function NewChatLandingContent({
       } else {
         // Normal path: bind to an existing registered agent.
         const provisional = siblingSource ? nestedProvisional : newTempConversation();
+        // The generated-directory preflight awaits, so the viewer can leave
+        // while it runs. A create whose view moved on keeps its server session
+        // and hydration, but must not activate the optimistic conversation
+        // over whatever session is on screen (or navigate back to it).
+        const stillOnCreateView = onScreenRef.current && window.location.href === createLocation;
         try {
           // The floating panel delivers the first message itself; no window shows a temp chat.
           localConv = floating
             ? null
-            : beginLocalConversation(initialPrompt, files, provisional, localProject, {
-                // Seed the temp session with the NORMALIZED create identity so the
-                // optimistic composer shows the model/effort/harness/routing being
-                // created, not state projected from the previously active session.
-                modelOverride: normalizedModelOverride,
-                llmModel: resolvedDefaultModel,
-                reasoningEffort: normalizedReasoningEffort,
-                // The RESOLVED native wrapper harness (e.g. "codex-native"), not the
-                // usually-null pickedHarness for a native agent — so the temp page
-                // adapter can re-derive the native model/effort/permission identity.
-                harness: smartRoutingHarnessSelected
-                  ? null
-                  : (selectedNativeHarness ?? pickedHarness ?? null),
-                costControlModeOverride: costControlOverride ?? null,
-                boundAgentId: effectiveAgentId,
-                // Name (not just id) so the in-session temp composer can evaluate
-                // routing eligibility (isCostRoutingSession needs a bound agent).
-                boundAgentName: agent?.display_name ?? agent?.name ?? null,
-                // Chosen host so temp routing's per-family gateway guard uses the
-                // real host (null for a sandbox create).
-                hostId: sandboxSelected ? null : selectedHostId,
-              });
-          if (localConv !== null && !onProjectHome) {
+            : beginLocalConversation(
+                initialPrompt,
+                files,
+                provisional,
+                localProject,
+                {
+                  // Seed the temp session with the NORMALIZED create identity so the
+                  // optimistic composer shows the model/effort/harness/routing being
+                  // created, not state projected from the previously active session.
+                  modelOverride: normalizedModelOverride,
+                  llmModel: resolvedDefaultModel,
+                  reasoningEffort: normalizedReasoningEffort,
+                  // The RESOLVED native wrapper harness (e.g. "codex-native"), not the
+                  // usually-null pickedHarness for a native agent — so the temp page
+                  // adapter can re-derive the native model/effort/permission identity.
+                  harness: smartRoutingHarnessSelected
+                    ? null
+                    : (selectedNativeHarness ?? pickedHarness ?? null),
+                  costControlModeOverride: costControlOverride ?? null,
+                  boundAgentId: effectiveAgentId,
+                  // Name (not just id) so the in-session temp composer can evaluate
+                  // routing eligibility (isCostRoutingSession needs a bound agent).
+                  boundAgentName: agent?.display_name ?? agent?.name ?? null,
+                  // Chosen host so temp routing's per-family gateway guard uses the
+                  // real host (null for a sandbox create).
+                  hostId: sandboxSelected ? null : selectedHostId,
+                },
+                { activate: stillOnCreateView },
+              );
+          if (
+            localConv !== null &&
+            !onProjectHome &&
+            onScreenRef.current &&
+            window.location.href === createLocation
+          ) {
             navigate(sessionLocation(localConv.tempConvId));
           }
         } catch {
@@ -6805,7 +6954,7 @@ function NewChatLandingContent({
                   previewSandboxProvider,
                   previewHarness,
                   effectiveAgentId,
-                  cacheUser,
+                  resolvedUserId,
                 ),
               });
             }
@@ -7027,7 +7176,7 @@ function NewChatLandingContent({
         }
       }
       if (onProjectHome && onScreenRef.current) onSessionStarted?.();
-    } catch {
+    } catch (err) {
       if (siblingSource && createdSessionId) {
         const stillViewing = localConv
           ? stillViewingLocalSession(localConv.tempConvId)
@@ -7047,7 +7196,10 @@ function NewChatLandingContent({
         }
         return;
       }
-      const msg = "Couldn't reach the server. Check your connection and try again.";
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Couldn't reach the server. Check your connection and try again.";
       returnDraftToUser(localConv?.tempConvId);
       tearDownLocalConversation();
       // Toast when the landing screen is gone (navigate-first); inline otherwise.
@@ -7339,8 +7491,7 @@ function NewChatLandingContent({
                     paths={recent}
                     selectedPath={workspaceTrimmed}
                     onSelect={(path) => {
-                      workspaceFromConfigRef.current = false;
-                      setWorkspace(path);
+                      setWorkspaceExplicit(path);
                       addRecent(path);
                       setWorkspacePopoverOpen(false);
                     }}
@@ -7439,6 +7590,7 @@ function NewChatLandingContent({
                             checked={branchName.trim() === "" && activeWorktree === null}
                             onChange={() => {
                               workspaceFromConfigRef.current = false;
+                              workspaceWasDefaultedRef.current = false;
                               if (activeWorktree !== null && mainWorktree !== null) {
                                 setWorkspace(mainWorktree.path);
                               }
@@ -7482,8 +7634,7 @@ function NewChatLandingContent({
                                     }
                                     name="new-chat-existing-worktree"
                                     onSelect={() => {
-                                      workspaceFromConfigRef.current = false;
-                                      setWorkspace(worktree.path);
+                                      setWorkspaceExplicit(worktree.path);
                                       setBranchName("");
                                       setAutoSeededBranch("");
                                       setWorktreePopoverOpen(false);
@@ -8467,8 +8618,7 @@ function NewChatLandingContent({
             initialPath={workspacePickerInitialPath}
             description="Choose a folder for the new session."
             onConfirm={(path) => {
-              workspaceFromConfigRef.current = false;
-              setWorkspace(path);
+              setWorkspaceExplicit(path);
               addRecent(path);
             }}
             occupancyForPath={

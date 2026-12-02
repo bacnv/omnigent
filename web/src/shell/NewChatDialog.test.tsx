@@ -88,6 +88,7 @@ import {
   matchSkillInvocation,
   normalizeWorkspacePath,
   resolveThisMachineHostId,
+  defaultUserWorkspace,
   sessionsSharingDirectory,
   worktreePathTail,
   NewChatLandingScreen,
@@ -131,7 +132,12 @@ import { SHELL_MENTION_REFUSAL } from "@/components/composer/composerHighlight";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
-import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
+import {
+  authenticatedFetch,
+  getCurrentUserId,
+  getIdentityStatus,
+  resolveIdentity,
+} from "@/lib/identity";
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import {
@@ -165,6 +171,7 @@ import {
   onHostStatusChanged,
 } from "@/lib/nativeBridge";
 import { writeHideUnconfiguredHarnesses } from "@/lib/harnessVisibilityPreferences";
+import { recentWorkspacesStorageKey } from "@/hooks/useRecentWorkspaces";
 import { readHarnessOptions } from "@/lib/modePreferences";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import {
@@ -286,6 +293,7 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: vi.fn(),
   getCurrentUserId: vi.fn(() => null),
+  getIdentityStatus: vi.fn(() => ({ kind: "signedIn", userId: null })),
   resolveIdentity: vi.fn(async () => null),
 }));
 // Desktop bridge: default to the browser/jsdom world (isElectronShell → false),
@@ -335,6 +343,9 @@ vi.mock("@/hooks/useAvailableAgents", () => ({
 vi.mock("@/lib/agentsApi", () => ({ installAgentBundle: vi.fn() }));
 vi.mock("@/hooks/useHostFilesystem", () => ({
   useHostFilesystem: vi.fn(),
+  // The landing screen creates a generated per-user workspace before the
+  // optimistic conversation; tests that exercise it override this.
+  createHostDirectory: vi.fn(async () => "/created"),
   // WorkspacePicker (rendered by the file browser) reads this on mount;
   // an idle mutation keeps it inert for these tests.
   useCreateHostDirectory: vi.fn(() => ({ mutateAsync: vi.fn(), isPending: false })),
@@ -619,6 +630,46 @@ describe("resolveThisMachineHostId", () => {
     expect(resolveThisMachineHostId(null, true, ["host_a", "host_b"])).toBeNull();
     expect(resolveThisMachineHostId(null, false, ["host_online"])).toBeNull();
   });
+});
+
+describe("defaultUserWorkspace", () => {
+  it.each([
+    ["/home/claude", "alice", "/home/claude/alice"],
+    ["/root", "alice", "/root/alice"],
+    ["/", "alice", "/alice"],
+    ["/home/claude/", "alice", "/home/claude/alice"],
+    ["/home/claude///", "alice", "/home/claude/alice"],
+    ["C:/Users/claude", "alice", "C:/Users/claude/alice"],
+    ["C:\\Users\\claude", "alice", "C:\\Users\\claude\\alice"],
+    ["C:\\", "alice", "C:\\alice"],
+  ])("builds the default workspace for %s + %s", (home, user, expected) => {
+    expect(defaultUserWorkspace(home, user)).toBe(expected);
+  });
+
+  // The username becomes a path component, so anything that could escape the
+  // home directory (or that isn't the identity verbatim) must be refused.
+  it.each([
+    "",
+    ".",
+    "..",
+    "../escape",
+    "/absolute",
+    "a/b",
+    "a\\b",
+    " alice ",
+    "Alice",
+    "bac.nv",
+    "bac@nv",
+  ])("rejects unsafe username %j", (user) => {
+    expect(defaultUserWorkspace("/home/claude", user)).toBeNull();
+  });
+
+  it.each(["", " ", "  ", "relative/home", "~", "C:relative"])(
+    "returns null for non-absolute home %j",
+    (home) => {
+      expect(defaultUserWorkspace(home, "alice")).toBeNull();
+    },
+  );
 });
 
 // Keep the submit gate aligned with the server's workspace validation.
@@ -1075,6 +1126,16 @@ describe("sandbox repository helpers", () => {
 // these pin the cases the seed depends on: a normal entry, a top-level entry,
 // and the one case it can't resolve (empty home → null → blank field).
 describe("deriveHomeDir", () => {
+  it.each([
+    ["C:/Users/claude/projects", "C:/Users/claude"],
+    ["C:\\Users\\claude\\projects", "C:\\Users\\claude"],
+    ["C:\\projects", "C:\\"],
+    ["/", "/"],
+    ["/home/claude/projects/", "/home/claude/projects"],
+  ])("derives home from %s", (entry, expected) => {
+    expect(deriveHomeDir([fsEntry(entry)])).toBe(expected);
+  });
+
   it("returns the parent directory of the first entry", () => {
     expect(deriveHomeDir([fsEntry("/Users/corey/projects"), fsEntry("/Users/corey/Desktop")])).toBe(
       "/Users/corey",
@@ -1777,11 +1838,11 @@ describe("model picker hotkey", () => {
     expect(await screen.findByTestId("new-chat-landing-agent-models")).toBeVisible();
     const selectedModel = within(screen.getByTestId("new-chat-landing-agent-models")).getByRole(
       "menuitemcheckbox",
-      { name: "Default" },
+      { name: "Sonnet 4.6" },
     );
     await waitFor(() => expect(selectedModel).toHaveFocus());
     await user.keyboard("{ArrowDown}");
-    const nextModel = screen.getByRole("menuitemcheckbox", { name: "Opus 4.8" });
+    const nextModel = screen.getByRole("menuitemcheckbox", { name: "Haiku 4.5" });
     expect(nextModel).toHaveFocus();
 
     // Focus remains where the user moved it, and the shortcut works again
@@ -1799,7 +1860,7 @@ describe("model picker hotkey", () => {
     await waitFor(() =>
       expect(
         within(screen.getByTestId("new-chat-landing-agent-models")).getByRole("menuitemcheckbox", {
-          name: "Default",
+          name: "Sonnet 4.6",
         }),
       ).toHaveFocus(),
     );
@@ -2020,6 +2081,26 @@ describe("NewChatLandingScreen initial picker loading", () => {
     expect(screen.getByTestId("new-chat-landing-input")).toBeEnabled();
     return screen.getByTestId("new-chat-landing-agent-select");
   }
+
+  it("prefers Claude Code for a fresh selection even when another agent sorts first", () => {
+    mockAgents([
+      {
+        id: "a_other",
+        name: "custom-native",
+        display_name: "Custom Native",
+        description: null,
+        harness: "claude-native",
+        skills: [],
+      },
+      ...DEFAULT_LANDING_AGENTS,
+    ]);
+
+    renderLanding();
+
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+      "Claude Code, Model Sonnet 4.6, Effort High",
+    );
+  });
 
   it("keeps one placeholder through agents, host selection, models, and saved preference seeding", async () => {
     localStorage.setItem(LAST_AGENT_KEY, "a1");
@@ -2326,6 +2407,9 @@ describe("NewChatLandingScreen cached picker preview", () => {
     setOmnigentHostConfig({ serverIdentity: "picker-test-server" });
     localStorage.setItem(LAST_AGENT_KEY, "a1");
     localStorage.setItem("omnigent:last-host-choice", "host_1");
+    // Recents are viewer-scoped; seed the signed-in viewer's list.
+    const viewerRecentsKey = recentWorkspacesStorageKey("picker-user@example.test");
+    localStorage.setItem(viewerRecentsKey, JSON.stringify({ host_1: ["/Users/corey/repo"] }));
     localStorage.setItem(
       HARNESS_OPTIONS_KEY,
       JSON.stringify({ "claude-native": { model: "sonnet", effort: "high" } }),
@@ -2933,6 +3017,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
   it("waits for the matching boot identity before restoring the cached display through pending queries", async () => {
     const snapshot = seedResolvedPicker();
     getCurrentUserIdMock.mockReturnValue(null);
+    vi.mocked(getIdentityStatus).mockReturnValueOnce({ kind: "unknown" });
     let resolveUser!: (user: string | null) => void;
     resolveIdentityMock.mockReturnValue(
       new Promise((resolve) => {
@@ -2984,6 +3069,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
     async (user) => {
       const snapshot = seedResolvedPicker();
       getCurrentUserIdMock.mockReturnValue(null);
+      vi.mocked(getIdentityStatus).mockReturnValueOnce({ kind: "unknown" });
       let resolveUser!: (user: string | null) => void;
       resolveIdentityMock.mockReturnValue(
         new Promise((resolve) => {
@@ -3150,7 +3236,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
   });
 
   it("spins through home-directory discovery without painting temporary directory or permission defaults", () => {
-    localStorage.removeItem(RECENT_KEY);
+    localStorage.removeItem(recentWorkspacesStorageKey("picker-user@example.test"));
     localStorage.setItem(
       HARNESS_OPTIONS_KEY,
       JSON.stringify({ "claude-native": { mode: "plan" } }),
@@ -3197,7 +3283,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
   it.each(["empty", "error"] as const)(
     "ends directory loading after an %s home-directory response",
     (result) => {
-      localStorage.removeItem(RECENT_KEY);
+      localStorage.removeItem(recentWorkspacesStorageKey("picker-user@example.test"));
       useHostFilesystemMock.mockReturnValue({
         ...PENDING_QUERY_STATE,
         data: undefined,
@@ -3224,7 +3310,10 @@ describe("NewChatLandingScreen cached picker preview", () => {
   );
 
   it("remembers an explicitly picked recent folder on a fresh visit", () => {
-    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/work/first", "/work/second"] }));
+    localStorage.setItem(
+      recentWorkspacesStorageKey("picker-user@example.test"),
+      JSON.stringify({ host_1: ["/work/first", "/work/second"] }),
+    );
     const { unmount } = renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-workspace-chip"), { button: 0 });
     fireEvent.click(screen.getByTestId("new-chat-landing-workspace-chip"));
@@ -3241,7 +3330,10 @@ describe("NewChatLandingScreen cached picker preview", () => {
   });
 
   it("does not cache placeholder worktree labels after changing the directory", () => {
-    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/work/first", "/work/second"] }));
+    localStorage.setItem(
+      recentWorkspacesStorageKey("picker-user@example.test"),
+      JSON.stringify({ host_1: ["/work/first", "/work/second"] }),
+    );
     const firstWorktree = { path: "/work/first", branch: "main", is_main: true, detached: false };
     let secondReady = false;
     useHostWorktreesMock.mockImplementation(
@@ -4559,6 +4651,8 @@ describe("NewChatLandingScreen", () => {
     ]);
     renderLanding();
     const picker = screen.getByTestId("new-chat-landing-agent-select");
+    // A catalog without the fresh Sonnet row seeds no model or effort, so the
+    // picker falls back to the host's advertised default.
     expect(picker).toHaveAccessibleName("Claude Code, Model Opus");
     fireEvent.pointerDown(picker, { button: 0 });
     const summary = screen.getByTestId("new-chat-landing-agent-summary-a1");
@@ -4618,15 +4712,15 @@ describe("NewChatLandingScreen", () => {
     const picker = screen.getByTestId("new-chat-landing-agent-select");
     expect(picker).not.toHaveTextContent("Claude Code");
     expect(picker).not.toHaveTextContent("Default");
-    expect(picker).toHaveAccessibleName("Claude Code, Model Opus 4.8");
+    expect(picker).toHaveAccessibleName("Claude Code, Model Sonnet 4.6, Effort High");
     // The hover summary is a styled tooltip with bold keys, never the
     // unstyled native `title` hover.
     expect(picker).not.toHaveAttribute("title");
     fireEvent.focus(picker);
     const pickerTooltip = await screen.findByTestId("new-chat-landing-agent-tooltip");
     expect(pickerTooltip).toHaveTextContent("Harness: Claude Code");
-    expect(pickerTooltip).toHaveTextContent("Model: Default (Opus 4.8)");
-    expect(pickerTooltip).not.toHaveTextContent("Effort:");
+    expect(pickerTooltip).toHaveTextContent("Model: Sonnet 4.6");
+    expect(pickerTooltip).toHaveTextContent("Effort: High");
     for (const key of within(pickerTooltip).getAllByText(/^(Harness|Model|Effort):$/)) {
       expect(key).toHaveClass("font-semibold");
     }
@@ -4646,7 +4740,9 @@ describe("NewChatLandingScreen", () => {
       "items-baseline",
       "gap-1",
     );
-    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("Opus 4.8");
+    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent(
+      "Sonnet 4.6",
+    );
     expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveClass(
       "min-w-0",
       "truncate",
@@ -4656,7 +4752,7 @@ describe("NewChatLandingScreen", () => {
       "text-foreground",
     );
     expect(screen.queryByTestId("new-chat-landing-config-gear")).toBeNull();
-    expect(screen.queryByTestId("new-chat-landing-agent-effort-value")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-effort-value")).toHaveTextContent("High");
 
     fireEvent.pointerDown(picker, { button: 0 });
     const [rootMenu] = screen.getAllByRole("menu");
@@ -4687,7 +4783,7 @@ describe("NewChatLandingScreen", () => {
 
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-high"));
     expect(screen.getByTestId("new-chat-landing-agent-config-value")).toHaveTextContent(
-      "Opus 4.8High",
+      "Sonnet 4.6High",
     );
     expect(screen.getByTestId("new-chat-landing-agent-effort-value")).toHaveTextContent("High");
     expect(screen.getByTestId("new-chat-landing-agent-effort-value")).toHaveClass(
@@ -4698,7 +4794,7 @@ describe("NewChatLandingScreen", () => {
       "text-muted-foreground",
     );
     expect(screen.getByTestId("new-chat-landing-agent-effort-value")).not.toHaveClass("hidden");
-    expect(picker).toHaveAccessibleName("Claude Code, Model Opus 4.8, Effort High");
+    expect(picker).toHaveAccessibleName("Claude Code, Model Sonnet 4.6, Effort High");
   });
 
   it.each([
@@ -5164,6 +5260,10 @@ describe("NewChatLandingScreen", () => {
 
     // Switch the sidekick; the composed variant flows to the create body.
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-fusion-sidekick-swe-2-high"));
+    devinWithFusion.data = [...devinWithFusion.data];
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "refresh catalog" },
+    });
     const { body } = await submitAndReadBody();
     expect(body.model_override).toBe("fusion-fable-medium-swe2high");
     expect(body.reasoning_effort).toBeUndefined();
@@ -5546,9 +5646,9 @@ describe("NewChatLandingScreen", () => {
 
     const picker = screen.getByTestId("new-chat-landing-agent-select");
     expect(within(picker).getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent(
-      "Default",
+      "Sonnet 4.6",
     );
-    expect(picker).toHaveAccessibleName("Claude Code, Model Default");
+    expect(picker).toHaveAccessibleName("Claude Code, Model Sonnet 4.6, Effort High");
 
     selectAgent("a2");
     expect(picker).toHaveAccessibleName("Codex, Model GPT-5.5");
@@ -6574,6 +6674,31 @@ describe("NewChatLandingScreen", () => {
     expect(body.model_override).toBeUndefined();
   });
 
+  it("does not seed Claude from a remounted Codex draft", async () => {
+    renderLanding();
+    openAgentModels("a2");
+    pickPrimaryOption("model", "GPT-5.6");
+    pickPrimaryOption("effort", "xHigh");
+    closePrimaryPicker();
+    cleanup();
+    renderLanding();
+    selectAgent("a1");
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBe("sonnet");
+    expect(body.reasoning_effort).toBe("high");
+  });
+
+  it("shows the effort sent with Claude's harness default model", async () => {
+    renderLanding();
+    openAgentModels("a1");
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-default"));
+    closePrimaryPicker();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Effort High/);
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBeUndefined();
+    expect(body.reasoning_effort).toBe("high");
+  });
+
   it("offers every Codex approval mode in the hand dropdown", () => {
     renderLanding();
     selectAgent("a2");
@@ -6657,10 +6782,10 @@ describe("NewChatLandingScreen", () => {
     pickPrimaryOption("effort", "High");
     closePrimaryPicker();
 
-    // Claude's row reopens on its own remembered effort (nothing stored →
-    // Default) — the Codex pick must not ride the shared state across.
+    // Claude's row reopens on its own fresh High default — the Codex pick must
+    // not ride the shared state across.
     openAgentModels("a1");
-    expect(selectedPickerEffort().textContent).toContain("Default");
+    expect(selectedPickerEffort().textContent).toContain("High");
     closePrimaryPicker();
 
     // Codex reopens on the remembered pick, still valid for its ladder.
@@ -6682,9 +6807,9 @@ describe("NewChatLandingScreen", () => {
     closePrimaryPicker();
 
     // The Codex model is remembered under codex-native only; Claude Code's
-    // picker should reopen on its own Default instead of inheriting the GPT id.
+    // picker should reopen on its own fresh Sonnet default, not inherit the GPT id.
     openAgentModels("a1");
-    expect(selectedPickerModel().textContent).toContain("Default");
+    expect(selectedPickerModel().textContent).toContain("Sonnet 4.6");
     expect(selectedPickerModel().textContent).not.toContain("GPT-5.6");
     closePrimaryPicker();
 
@@ -10694,7 +10819,9 @@ describe("NewChatLandingScreen agent picker + Edit settings", () => {
   it("summarizes the current settings across the integrated controls", () => {
     renderLanding();
     pickPermissionOption("plan");
-    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("Default");
+    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent(
+      "Sonnet 4.6",
+    );
     expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent("Plan");
   });
 
@@ -10717,8 +10844,8 @@ describe("NewChatLandingScreen agent picker + Edit settings", () => {
     fireEvent.focus(picker);
     const pickerTooltip = await screen.findByTestId("new-chat-landing-agent-tooltip");
     expect(pickerTooltip).toHaveTextContent("Harness: Claude Code");
-    expect(pickerTooltip).toHaveTextContent("Model: Default");
-    expect(pickerTooltip).not.toHaveTextContent("Effort:");
+    expect(pickerTooltip).toHaveTextContent("Model: Sonnet 4.6");
+    expect(pickerTooltip).toHaveTextContent("Effort: High");
     expect(pickerTooltip).toHaveTextContent("Connection: Claude subscription");
     fireEvent.blur(picker);
   });
@@ -11475,10 +11602,10 @@ describe("NewChatLandingScreen smart routing", () => {
     openAgentModels("a2");
     expect(selectedPickerModel().textContent).toContain("Smart Routing");
     closePrimaryPicker();
-    // Claude Code never had routing picked, so it stays on Default.
+    // Claude Code never had routing picked, so it stays on its fresh Sonnet default.
     openAgentModels("a1");
     const model = selectedPickerModel();
-    expect(model.textContent).toContain("Default");
+    expect(model.textContent).toContain("Sonnet 4.6");
     expect(model.textContent).not.toContain("Smart Routing");
   });
 
@@ -12132,7 +12259,7 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
       expect(chip).toHaveAccessibleName(
         configured?.["claude-native"] === false
           ? "Codex, Model GPT-5.5"
-          : "Claude Code, Model Default",
+          : "Claude Code, Model Sonnet 4.6, Effort High",
       );
       expect(screen.queryByTestId("new-chat-landing-smart-routing-dropped")).toBeNull();
       openPicker();
@@ -12274,7 +12401,7 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
 
     remountLanding({ smart_routing_enabled: true });
     expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
-      "Claude Code, Model Default",
+      "Claude Code, Model Sonnet 4.6, Effort High",
     );
   });
 

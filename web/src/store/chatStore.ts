@@ -468,6 +468,7 @@ export function beginLocalConversation(
   provisional = newTempConversation(),
   project?: LocalConversationProject,
   model?: OptimisticSessionModel,
+  { activate = true }: { activate?: boolean } = {},
 ): { tempConvId: string; pendingMsgTempId: string; createToken: string } | null {
   if (queryClient === null) return null;
   const { id: tempConvId, token: createToken } = provisional;
@@ -531,9 +532,14 @@ export function beginLocalConversation(
     loadingConversation: false,
     status: "streaming",
   });
-  useChatStore.setState({ conversationId: tempConvId });
-  conversationRegistry.setActive(tempConvId);
-  mirrorActiveEntry();
+  // A background create (the view moved on while provisioning ran) still owns
+  // its optimistic conversation and hydrates it later, but must not make it
+  // the store's active conversation.
+  if (activate) {
+    useChatStore.setState({ conversationId: tempConvId });
+    conversationRegistry.setActive(tempConvId);
+    mirrorActiveEntry();
+  }
   return { tempConvId, pendingMsgTempId, createToken };
 }
 

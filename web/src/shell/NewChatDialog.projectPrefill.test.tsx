@@ -93,6 +93,8 @@ vi.mock("@/store/chatStore", () => ({
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
   getCurrentUserId: vi.fn(() => null),
+  getIdentityStatus: () => ({ kind: "signedIn", userId: null }),
+  subscribeIdentity: () => () => {},
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
@@ -1170,11 +1172,11 @@ describe("NewChatLandingScreen project prefill", () => {
   });
 
   it.each([
-    { pick: "Smart Routing", sent: { cost_control_mode_override: "on" } },
-    { pick: "Sonnet", sent: { model_override: "sonnet" } },
+    { pick: "Smart Routing", sent: { cost_control_mode_override: "on" }, effort: undefined },
+    { pick: "Sonnet", sent: { model_override: "sonnet" }, effort: "high" },
   ])(
     "keeps an explicit $pick pick when a project effort arrives afterwards",
-    async ({ pick, sent }) => {
+    async ({ pick, sent, effort }) => {
       setClaudeAgentAndModels();
       setProjectConfig({ host_id: "host_1", agent_id: CLAUDE_AGENT_ID });
       const { rerender } = renderRoutingLanding();
@@ -1183,12 +1185,12 @@ describe("NewChatLandingScreen project prefill", () => {
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: pick }));
       closeAgentConfig();
 
-      setProjectConfig({ host_id: "host_1", agent_id: CLAUDE_AGENT_ID, effort: "high" });
+      setProjectConfig({ host_id: "host_1", agent_id: CLAUDE_AGENT_ID, effort: "medium" });
       rerender(<NewChatLandingScreen />);
 
       const body = await submitAndReadBody();
       expect(body).toMatchObject(sent);
-      expect(body.reasoning_effort).toBeUndefined();
+      expect(body.reasoning_effort).toBe(effort);
     },
   );
 
