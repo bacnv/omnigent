@@ -817,6 +817,83 @@ async def test_list_filesystem_owner_check_blocks_other_users(
     assert resp.status_code == 403
 
 
+async def test_list_filesystem_admin_owned_host_allowed_for_other_user(
+    fs_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A regular user CAN browse an admin-owned host's filesystem."""
+    from omnigent.server.auth import AuthProvider
+    from omnigent.stores.permission_store.sqlalchemy_store import (
+        SqlAlchemyPermissionStore,
+    )
+
+    _app, _reg, host_store, conv_store = fs_app
+
+    class _Stub(AuthProvider):
+        def get_user_id(self, request: Any) -> str | None:
+            return request.headers.get("X-Test-User")
+
+    auth = _Stub()
+    import omnigent.server.routes.hosts as hosts_routes
+
+    async def _listed_directory(**_kwargs: object) -> dict[str, object]:
+        return {"status": "ok", "entries": [], "has_more": False, "error": None}
+
+    async def _model_options(**_kwargs: object) -> dict[str, object]:
+        return {"status": "ok", "models": []}
+
+    monkeypatch.setattr(hosts_routes, "_proxy_list_dir", _listed_directory)
+    monkeypatch.setattr(hosts_routes, "_proxy_model_options", _model_options)
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    permission_store.ensure_user("alice@example.com")
+    permission_store.set_admin("alice@example.com", True)
+
+    auth_app = FastAPI()
+    registry = HostRegistry()
+    auth_app.include_router(
+        create_host_tunnel_router(registry, host_store, auth_provider=auth),
+        prefix="/v1",
+    )
+    auth_app.include_router(
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=auth,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+    )
+
+    admin_host_id = "e5f60718293a4b5c6d7e8f901a2b3c4d"
+    host_store.upsert_on_connect(
+        host_id=admin_host_id,
+        name="alice-laptop",
+        user_id="alice@example.com",
+    )
+    registry.register(
+        admin_host_id,
+        object(),  # type: ignore[arg-type]  # The proxies are stubbed above.
+        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="alice-laptop"),
+        owner="alice@example.com",
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=auth_app), base_url="http://test"
+    ) as client:
+        resp = await client.get(
+            "/v1/hosts/e5f60718293a4b5c6d7e8f901a2b3c4d/filesystem",
+            headers={"X-Test-User": "bob@example.com"},
+        )
+        model_resp = await client.get(
+            "/v1/hosts/e5f60718293a4b5c6d7e8f901a2b3c4d/harnesses/claude/model-options",
+            headers={"X-Test-User": "bob@example.com"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert model_resp.status_code == 200, model_resp.text
+
+
 # ── Pagination ──────────────────────────────────────────
 
 

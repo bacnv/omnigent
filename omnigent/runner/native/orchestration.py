@@ -8698,6 +8698,139 @@ def _build_claude_native_base_args(
     return tuple(args)
 
 
+def _gateway_breaks_claude_auto_mode(base_url: str | None) -> bool:
+    """
+    Whether *base_url* is a non-Anthropic inference endpoint that cannot serve auto mode.
+
+    Claude Code's ``auto`` permission mode classifies each risky tool call
+    against an Anthropic-hosted endpoint that proxies don't implement. Pointed
+    at a gateway, the classifier request never returns and the turn hangs with
+    no ApprovalCard — the failure this guard exists to prevent.
+
+    :param base_url: The launch ``ANTHROPIC_BASE_URL``, or ``None`` when unset
+        (a direct Anthropic or subscription login).
+    :returns: ``True`` iff inference is proxied somewhere other than Anthropic.
+    """
+    if not base_url:
+        return False
+    from urllib.parse import urlparse
+
+    try:
+        hostname = (urlparse(base_url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        # A malformed URL (``http://[bad``) still means "not Anthropic", and
+        # must not abort the launch.
+        return True
+    if not hostname:
+        # Scheme-less values (``gateway:8080``) parse as a path, so the host is
+        # unknown; treat an explicit base URL as proxied rather than fail open.
+        return True
+    return not (hostname == "anthropic.com" or hostname.endswith(".anthropic.com"))
+
+
+def _claude_launch_base_url(launch_env: Mapping[str, str] | None) -> str | None:
+    """Use the explicit transport, or the managed/user/process env precedence."""
+    from omnigent.harnesses.claude_native.main import claude_ambient_transport
+
+    return (launch_env or {}).get("ANTHROPIC_BASE_URL") or dict(
+        claude_ambient_transport().env
+    ).get("ANTHROPIC_BASE_URL")
+
+
+def _drop_gateway_auto_permission_mode(
+    args: tuple[str, ...],
+    *,
+    base_url: str | None,
+    session_id: str,
+) -> tuple[str, ...]:
+    """
+    Pin a gateway-backed launch to ``default`` unless it names a working mode.
+
+    Two paths land a launch in auto mode, whose classifier cannot answer
+    through a proxy gateway: a spec declaring ``permission_mode: auto`` (or a
+    picker choice), and no mode at all, which Claude Code 2.1.3xx resolves to
+    auto on its own. Both become ``default``, so the session prompts through
+    the web UI instead of hanging on its first risky tool.
+
+    :param args: Assembled base Claude args, e.g. ``("--permission-mode", "auto")``.
+    :param base_url: The effective launch ``ANTHROPIC_BASE_URL`` (see
+        :func:`_claude_launch_base_url`).
+    :param session_id: Session id, for the warning.
+    :returns: *args* unchanged when the guard does not apply, else the same
+        args pinned to ``default``.
+    """
+    from omnigent.harnesses.claude_native.bridge import _arg_value
+
+    effective = _arg_value(args, "--permission-mode")
+    if not _gateway_breaks_claude_auto_mode(base_url):
+        return args
+    if effective is None:
+        # Claude Code 2.1.3xx defaults to ``auto`` when the flag is absent
+        # (verified by reading the pane footer: no flag renders "auto mode on").
+        # An agent spec with no ``permission_mode`` therefore lands in auto on
+        # every launch, and the classifier behind it cannot answer through a
+        # gateway — so pin the prompting mode explicitly.
+        _logger.warning(
+            "claude-native session=%s launched without a permission mode; Claude Code "
+            "defaults to auto, whose classifier cannot run through the gateway at %s. "
+            "Pinning --permission-mode default.",
+            session_id,
+            _endpoint_origin_for_log(base_url),
+        )
+        return (*args, "--permission-mode", "default")
+    if effective != "auto":
+        return args
+    # Rewrite both spellings ``_arg_value`` accepts, so the guard cannot fire on
+    # a value it then fails to replace (``--permission-mode=auto``). The bare
+    # form takes the next arg as its value only when that arg is not a flag,
+    # matching ``_arg_value``: otherwise it is left alone rather than overwriting
+    # a following flag.
+    rewritten: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--permission-mode=auto":
+            rewritten.append("--permission-mode=default")
+        elif (
+            arg == "--permission-mode"
+            and idx + 1 < len(args)
+            and not args[idx + 1].startswith("--")
+        ):
+            rewritten.extend((arg, "default"))
+            idx += 1  # consume the replaced value
+        else:
+            rewritten.append(arg)
+        idx += 1
+    _logger.warning(
+        "claude-native session=%s asked for auto permission mode but inference is "
+        "gateway-backed (at %s); auto mode's classifier cannot run "
+        "there and the turn would hang. Launching in default (prompting) mode instead.",
+        session_id,
+        _endpoint_origin_for_log(base_url),
+    )
+    return tuple(rewritten)
+
+
+def _endpoint_origin_for_log(base_url: str | None) -> str:
+    """
+    Reduce a base URL to its origin so credentials and query strings stay out of logs.
+
+    :param base_url: The effective base URL, or ``None``.
+    :returns: ``scheme://host[:port]``, or ``"an unnamed endpoint"`` when there
+        is no usable URL.
+    """
+    from omnigent.harnesses.claude_native.main import _endpoint_origin
+
+    if not base_url:
+        return "an unnamed endpoint"
+    try:
+        origin = _endpoint_origin(base_url)
+    except ValueError:
+        return "an unparseable endpoint"
+    # ``_endpoint_origin`` returns the input unchanged when it has no scheme.
+    return origin if "//" in origin else "an unnamed endpoint"
+
+
 def _claude_terminal_env_unset(
     claude_config: ClaudeNativeUcodeConfig | None,
 ) -> list[str]:
@@ -10293,25 +10426,28 @@ async def _auto_create_claude_terminal(
         launch_model,
         extra={"session_id": session_id},
     )
-    base_claude_args = _build_claude_native_base_args(
-        reasoning_effort=session_effort,
-        # Precedence: per-session ``/model`` override > agent-spec pin
-        # (``executor.model``) > provider/ucode default. All three yield to an
-        # explicit ``--model`` in the user's pass-through args (handled in the
-        # helper).
-        model_override=launch_model,
-        terminal_launch_args=session_launch_args,
-        resume_external_session_id=resume_external_session_id,
-        skip_initial_prompt=await _claude_legacy_prompt_consumed(
-            server_client=server_client,
-            session_id=session_id,
+    base_claude_args = _drop_gateway_auto_permission_mode(
+        _build_claude_native_base_args(
+            reasoning_effort=session_effort,
+            # Precedence: per-session ``/model`` override > agent-spec pin
+            # (``executor.model``) > provider default. An explicit ``--model``
+            # in the pass-through args takes precedence over all three.
+            model_override=launch_model,
             terminal_launch_args=session_launch_args,
-            has_prior_history=(
-                session_external_id is not None
-                or fork_source_external_id is not None
-                or fork_carry_history
+            resume_external_session_id=resume_external_session_id,
+            skip_initial_prompt=await _claude_legacy_prompt_consumed(
+                server_client=server_client,
+                session_id=session_id,
+                terminal_launch_args=session_launch_args,
+                has_prior_history=(
+                    session_external_id is not None
+                    or fork_source_external_id is not None
+                    or fork_carry_history
+                ),
             ),
         ),
+        base_url=_claude_launch_base_url(claude_config.env if claude_config else None),
+        session_id=session_id,
     )
 
     # Pass ``ap_server_url`` so ``build_hook_settings`` registers the

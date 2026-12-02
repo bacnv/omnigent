@@ -16,14 +16,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.routes._auth_helpers import require_access
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
-from omnigent.stores.host_store import host_is_live
 from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
@@ -315,6 +314,7 @@ async def _authorize_host_for_workspace(
     host_id: str,
     host_store: Any | None,
     host_registry: Any,
+    permission_store: PermissionStore | None = None,
 ) -> str | None:
     """
     Authorize host ownership and classify a wrong-replica landing.
@@ -331,10 +331,11 @@ async def _authorize_host_for_workspace(
         the ownership check (minimal test wirings).
     :param host_registry: Live host tunnels on this replica.
     :returns: The host's display name for error messages, or ``None``.
-    :raises WrongReplicaError: When the host is live but its tunnel is on
-        another replica.
+    :raises OmnigentError: ``WRONG_REPLICA`` when a sharded deployment
+        reports the host live on another replica, or ``CONFLICT`` when it
+        is unreachable.
     """
-    from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 
     if host_store is None:
         return None
@@ -343,21 +344,13 @@ async def _authorize_host_for_workspace(
         user_id=user_id,
         host_id=host_id,
         host_store=host_store,
+        permission_store=permission_store,
     )
-    # Wrong-replica classification, same as the /v1/hosts/* endpoints and
-    # RunnerRouter: validate_workspace does a local host_registry miss
-    # → "host is offline" (invalid_input), which the client can't recover
-    # from. If the host is live per the store but its tunnel isn't on this
-    # replica, the create landed on the wrong replica — surface WRONG_REPLICA
-    # naming the slice key that re-addresses it. A genuinely offline host
-    # falls through to the invalid_input case. Both are 400; the distinct
-    # code, not the status, is what tells the client to re-address rather
-    # than give up. Safe to raise here: workspace validation runs BEFORE
-    # create_conversation, so no orphan row is left.
-    if host_registry is not None and host_registry.get(host_id) is None and host_is_live(host):
-        raise WrongReplicaError(
-            f"host {host.name or host_id!r} is on another replica", host_id=host_id
-        )
+    # Classify a local tunnel miss before workspace validation turns it into
+    # INVALID_INPUT. This also keeps single-replica misses from entering a
+    # futile WRONG_REPLICA retry loop.
+    if host_registry is not None and host_registry.get(host_id) is None:
+        raise host_absent_error(host)
     return host.name
 
 
@@ -399,6 +392,7 @@ async def validate_existing_host_workspace(
     agent_cache: AgentCache | None,
     host_store: Any | None,
     host_registry: Any | None,
+    permission_store: PermissionStore | None = None,
 ) -> str:
     """Validate a connected-host workspace against the agent's os_env boundary."""
     workspace = _require_absolute_host_workspace(workspace)
@@ -421,6 +415,7 @@ async def validate_existing_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        permission_store=permission_store,
     )
 
     # Read the agent's os_env.cwd — None when the spec has no os_env block
@@ -462,6 +457,7 @@ async def validate_uploaded_bundle_host_workspace(
     spec_cwd: str | None,
     host_store: Any | None,
     host_registry: Any | None,
+    permission_store: PermissionStore | None = None,
 ) -> str:
     """
     Validate a connected-host workspace for a bundle-upload create.
@@ -498,6 +494,7 @@ async def validate_uploaded_bundle_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        permission_store=permission_store,
     )
     return await _canonical_workspace_or_invalid_input(
         host_registry=host_registry,

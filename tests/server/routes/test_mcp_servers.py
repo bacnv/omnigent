@@ -31,6 +31,7 @@ from omnigent.server.routes.mcp_servers import (
     request_host_set_mcp_server_enabled,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import sent_to_host
 
 _HOST_ID = "a828988dc0b441fb8d04dad3761773b9"
@@ -57,10 +58,13 @@ def _register(registry: HostRegistry, *capabilities: str) -> HostConnection:
 
 
 @pytest.fixture
-def mcp_app(db_uri: str) -> tuple[FastAPI, HostRegistry, HostStore]:
+def mcp_app(
+    db_uri: str,
+) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyPermissionStore]:
     registry = HostRegistry()
     hosts = HostStore(db_uri)
     hosts.upsert_on_connect(_HOST_ID, "laptop", "owner")
+    permissions = SqlAlchemyPermissionStore(db_uri)
     app = FastAPI()
     app.state.mcp_enabled = False
     app.include_router(
@@ -77,6 +81,7 @@ def mcp_app(db_uri: str) -> tuple[FastAPI, HostRegistry, HostStore]:
                     }
                 )
             ),
+            permission_store=permissions,
         ),
         prefix="/v1",
     )
@@ -85,7 +90,7 @@ def mcp_app(db_uri: str) -> tuple[FastAPI, HostRegistry, HostStore]:
     async def handle_error(request: Request, exc: OmnigentError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
 
-    return app, registry, hosts
+    return app, registry, hosts, permissions
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
@@ -102,7 +107,7 @@ def _client(app: FastAPI) -> httpx.AsyncClient:
 async def test_owner_gets_host_inventory(
     mcp_app, result: HostMcpServersResultFrame, status: int
 ) -> None:
-    app, registry, _ = mcp_app
+    app, registry, _, _ = mcp_app
     conn = _register(registry, CAP_MCP_INVENTORY)
     async with _client(app) as client:
         task = asyncio.create_task(
@@ -135,7 +140,7 @@ async def test_owner_gets_host_inventory(
 
 async def test_account_state_reaches_the_caller_through_the_tunnel(mcp_app) -> None:
     """The route publishes what the host reported, decoded the way the tunnel decodes it."""
-    app, registry, _ = mcp_app
+    app, registry, _, _ = mcp_app
     conn = _register(registry, CAP_MCP_INVENTORY)
     reported = {
         **_GITHUB,
@@ -165,7 +170,7 @@ async def test_account_state_reaches_the_caller_through_the_tunnel(mcp_app) -> N
 
 @pytest.mark.parametrize("user,status", [("stranger", 403), (None, 401)])
 async def test_non_owner_does_not_reach_the_host(mcp_app, user: str | None, status: int) -> None:
-    app, registry, _ = mcp_app
+    app, registry, _, _ = mcp_app
     conn = _register(registry, CAP_MCP_INVENTORY)
     async with _client(app) as client:
         response = await client.get(
@@ -176,8 +181,54 @@ async def test_non_owner_does_not_reach_the_host(mcp_app, user: str | None, stat
     assert conn.outbound_queue.empty()
 
 
+async def test_admin_owned_host_reachable_by_other_user(mcp_app) -> None:
+    """A regular user reaches a host owned by an admin.
+
+    Regression: this route resolved the host without passing the
+    permission store, so the admin-owned-host bypass never applied and
+    every non-owner got a 403 on a shared admin host.
+    """
+    app, registry, _, permissions = mcp_app
+    permissions.ensure_user("owner", is_admin=True)
+    conn = _register(registry, CAP_MCP_INVENTORY)
+
+    async with _client(app) as client:
+        task = asyncio.create_task(
+            client.get(f"/v1/hosts/{_HOST_ID}/mcp-servers", headers={"x-test-user": "alice"})
+        )
+        frame = decode_host_frame((await asyncio.wait_for(conn.outbound_queue.get(), 2)).data)
+        assert isinstance(frame, HostMcpServersFrame), (
+            "the request never reached the host — the caller was rejected before dispatch"
+        )
+        conn.pending_mcp_servers[frame.request_id].set_result(
+            HostMcpServersResultFrame(frame.request_id, "ok", mcp_servers=[_GITHUB])
+        )
+        response = await task
+
+    assert response.status_code == 200, (
+        "Admin-owned host should be reachable by any user, got "
+        f"{response.status_code}: {response.text}"
+    )
+
+
+async def test_non_admin_stranger_still_blocked(mcp_app) -> None:
+    """The bypass is admin-only: a plain owner stays private."""
+    app, registry, _, permissions = mcp_app
+    permissions.ensure_user("owner", is_admin=False)
+    conn = _register(registry, CAP_MCP_INVENTORY)
+
+    async with _client(app) as client:
+        response = await client.get(
+            f"/v1/hosts/{_HOST_ID}/mcp-servers",
+            headers={"x-test-user": "alice"},
+        )
+
+    assert response.status_code == 403
+    assert conn.outbound_queue.empty()
+
+
 async def test_unknown_host_is_not_found(mcp_app) -> None:
-    app, _, _ = mcp_app
+    app, _, _, _ = mcp_app
     async with _client(app) as client:
         response = await client.get(
             "/v1/hosts/0000000000000000000000000000beef/mcp-servers",
@@ -187,7 +238,7 @@ async def test_unknown_host_is_not_found(mcp_app) -> None:
 
 
 async def test_offline_host_is_a_conflict(mcp_app) -> None:
-    app, _, hosts = mcp_app
+    app, _, hosts, _ = mcp_app
     hosts.set_offline(_HOST_ID)
     async with _client(app) as client:
         response = await client.get(
@@ -197,7 +248,7 @@ async def test_offline_host_is_a_conflict(mcp_app) -> None:
 
 
 async def test_older_host_fails_fast_without_a_frame(mcp_app) -> None:
-    app, registry, _ = mcp_app
+    app, registry, _, _ = mcp_app
     conn = _register(registry)
     async with _client(app) as client:
         response = await client.get(
@@ -235,7 +286,7 @@ async def test_proxy_cleans_up_unanswered_requests(
 
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_enablement_inventory_gate(mcp_app, enabled):
-    app, registry, _ = mcp_app
+    app, registry, _, _ = mcp_app
     app.state.mcp_enabled = enabled
     conn = _register(registry, CAP_MCP_INVENTORY)
     async with _client(app) as client:
@@ -268,7 +319,7 @@ async def test_enablement_inventory_gate(mcp_app, enabled):
     ],
 )
 async def test_owner_put_through_tunnel(mcp_app, status, error_code, expected):
-    app, registry, _ = mcp_app
+    app, registry, _, _ = mcp_app
     app.state.mcp_enabled = True
     conn = _register(registry, CAP_MCP_SERVER_ENABLED)
     async with _client(app) as client:
@@ -319,7 +370,7 @@ async def test_owner_put_through_tunnel(mcp_app, status, error_code, expected):
     ],
 )
 async def test_put_rejections_do_not_reach_host(mcp_app, user, gate, capabilities, body, status):
-    app, registry, _ = mcp_app
+    app, registry, _, _ = mcp_app
     app.state.mcp_enabled = gate
     conn = _register(registry, *capabilities)
     async with _client(app) as client:

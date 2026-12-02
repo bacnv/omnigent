@@ -788,6 +788,7 @@ def create_scheduled_tasks_router(
                     user_id=user_id,
                     host_id=host_id,
                     host_store=host_store,
+                    permission_store=permission_store,
                 )
                 if host.sandbox_provider is not None:
                     raise OmnigentError(
@@ -811,6 +812,7 @@ def create_scheduled_tasks_router(
             agent_cache=agent_cache,
             host_store=getattr(request.app.state, "host_store", None),
             host_registry=getattr(request.app.state, "host_registry", None),
+            permission_store=permission_store,
         )
         return agent, canonical_workspace, validated_model, validated_effort
 

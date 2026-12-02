@@ -5866,22 +5866,42 @@ def create_app(
             tags=["skills"],
         )
         app.include_router(
-            create_harness_startup_router(host_registry, host_store, auth_provider=auth_provider),
+            create_harness_startup_router(
+                host_registry,
+                host_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["hosts"],
         )
         app.include_router(
-            create_plugins_router(host_registry, host_store, auth_provider=auth_provider),
+            create_plugins_router(
+                host_registry,
+                host_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["hosts"],
         )
         app.include_router(
-            create_skill_content_router(host_registry, host_store, auth_provider=auth_provider),
+            create_skill_content_router(
+                host_registry,
+                host_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["hosts"],
         )
         app.include_router(
-            create_mcp_tools_router(host_registry, host_store, auth_provider=auth_provider),
+            create_mcp_tools_router(
+                host_registry,
+                host_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["hosts"],
         )
@@ -5892,6 +5912,7 @@ def create_app(
                 auth_provider=auth_provider,
                 mcp_disabled_servers=app_mcp_disabled_servers,
                 feature_flags=resolved_feature_flags,
+                permission_store=permission_store,
             ),
             prefix="/v1",
             tags=["hosts"],

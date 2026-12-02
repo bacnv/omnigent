@@ -24,6 +24,7 @@ from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
     Host,
     HostStore,
+    hash_host_launch_token,
     host_is_live,
 )
 
@@ -1141,6 +1142,120 @@ def test_list_hosts_empty_for_unknown_owner(
     """
     result = host_store.list_hosts("nobody@example.com")
     assert result == []
+
+
+def test_list_hosts_for_owners_unions_multiple_owners(
+    host_store: HostStore,
+) -> None:
+    """
+    Verify list_hosts_for_owners returns hosts across all given owners.
+
+    If it only returns one owner's hosts, the IN-clause is broken or
+    missing.
+    """
+    host_store.upsert_on_connect(
+        "dd631c2a902eeead6632bb7a15d2a36d", "alice-laptop", "alice@example.com"
+    )
+    host_store.upsert_on_connect(
+        "af2aefbe4a416df7641bf8ca520f838f", "bob-laptop", "bob@example.com"
+    )
+    host_store.upsert_on_connect(
+        "58d8ac102d1d1b3db3f5056a7c8e196b", "carol-laptop", "carol@example.com"
+    )
+
+    result = host_store.list_hosts_for_owners(["alice@example.com", "bob@example.com"])
+
+    host_ids = {h.host_id for h in result}
+    assert host_ids == {
+        "dd631c2a902eeead6632bb7a15d2a36d",
+        "af2aefbe4a416df7641bf8ca520f838f",
+    }
+
+
+def test_list_hosts_for_owners_excludes_other_owners(
+    host_store: HostStore,
+) -> None:
+    """Hosts owned by users outside the owners list must not appear."""
+    host_store.upsert_on_connect(
+        "dd631c2a902eeead6632bb7a15d2a36d", "alice-laptop", "alice@example.com"
+    )
+    host_store.upsert_on_connect(
+        "af2aefbe4a416df7641bf8ca520f838f", "bob-laptop", "bob@example.com"
+    )
+
+    result = host_store.list_hosts_for_owners(["alice@example.com"])
+
+    assert [h.host_id for h in result] == ["dd631c2a902eeead6632bb7a15d2a36d"]
+
+
+def test_list_hosts_for_owners_dedupes_when_same_owner_repeated(
+    host_store: HostStore,
+) -> None:
+    """
+    Verify passing the same owner twice doesn't duplicate its hosts.
+
+    Covers the caller-is-also-admin case in the /v1/hosts route, where
+    the owners set may still contain a duplicate before de-duplication.
+    """
+    host_store.upsert_on_connect(
+        "dd631c2a902eeead6632bb7a15d2a36d", "alice-laptop", "alice@example.com"
+    )
+
+    result = host_store.list_hosts_for_owners(["alice@example.com", "alice@example.com"])
+
+    assert [h.host_id for h in result] == ["dd631c2a902eeead6632bb7a15d2a36d"]
+
+
+def test_list_hosts_for_owners_empty_input_returns_empty(
+    host_store: HostStore,
+) -> None:
+    """
+    Verify an empty owners list returns an empty result without
+    touching the database.
+    """
+    assert host_store.list_hosts_for_owners([]) == []
+
+
+def test_list_hosts_for_owners_orders_by_updated_at_desc(
+    host_store: HostStore,
+    db_uri: str,
+) -> None:
+    """Union results keep the same updated_at DESC ordering as list_hosts."""
+    host_store.upsert_on_connect(
+        "dd631c2a902eeead6632bb7a15d2a36d", "alice-old", "alice@example.com"
+    )
+    host_store.upsert_on_connect("af2aefbe4a416df7641bf8ca520f838f", "bob-new", "bob@example.com")
+    # Make alice's host older so bob sorts first.
+    _set_updated_at(db_uri, "dd631c2a902eeead6632bb7a15d2a36d", now_epoch() - 100)
+
+    result = host_store.list_hosts_for_owners(["alice@example.com", "bob@example.com"])
+
+    assert [h.host_id for h in result] == [
+        "af2aefbe4a416df7641bf8ca520f838f",
+        "dd631c2a902eeead6632bb7a15d2a36d",
+    ]
+
+
+def test_list_hosts_for_owners_is_workspace_scoped(
+    host_store: HostStore,
+) -> None:
+    """Hosts from another workspace must not leak into the owners union."""
+    from omnigent.db.db_models import workspace_scope
+
+    with workspace_scope(1):
+        host_store.upsert_on_connect(
+            "aa111111111111111111111111111111", "ws1-laptop", "alice@example.com"
+        )
+    with workspace_scope(2):
+        host_store.upsert_on_connect(
+            "bb222222222222222222222222222222", "ws2-laptop", "alice@example.com"
+        )
+        result = host_store.list_hosts_for_owners(["alice@example.com"])
+        assert [h.host_id for h in result] == ["bb222222222222222222222222222222"]
+
+    with workspace_scope(1):
+        result = host_store.list_hosts_for_owners(["alice@example.com"])
+        assert [h.host_id for h in result] == ["aa111111111111111111111111111111"]
 
 
 def test_get_host_returns_none_for_unknown(
@@ -2506,3 +2621,83 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+def test_external_host_reconnects_without_a_sandbox(db_uri: str) -> None:
+    """
+    An external host presenting a launch token reconnects without ever
+    having a sandbox generation.
+
+    A physical machine (a laptop, this repo's own runner) is registered
+    through the external-host path, which leaves ``sandbox_provider`` and
+    ``sandbox_id`` NULL. Its credential is armed out of band, so the
+    managed-token branch of ``upsert_on_connect`` is what revalidates it.
+    Requiring ``sandbox_id`` there rejects every such host with a
+    misleading "token is no longer valid" and a silent reconnect loop,
+    even though the token is correct and unexpired.
+    """
+    store = HostStore(db_uri)
+    host_id = "c0ffee1234567890abcdef1234567890"
+    token = "external-host-token"
+    store.upsert_on_connect(host_id=host_id, name="laptop", user_id="alice@example.com")
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == host_id)
+            .values(
+                token_hash=hash_host_launch_token(token),
+                token_expires_at=now_epoch() + 3600,
+            )
+        )
+        session.commit()
+
+    connected = store.upsert_on_connect(
+        host_id=host_id,
+        name="laptop",
+        user_id="alice@example.com",
+        managed_token=token,
+    )
+
+    assert connected.status == "online"
+    assert connected.sandbox_provider is None
+    assert connected.sandbox_id is None
+    # The credential still resolves after the reconnect.
+    assert store.resolve_launch_token(host_id, token) is not None
+
+
+def test_managed_host_without_sandbox_still_refuses_to_reconnect(db_uri: str) -> None:
+    """
+    The relaxed predicate must not weaken the managed host's generation
+    check: a row detached from its sandbox is mid-cleanup, and its token
+    must not re-register the host.
+
+    Without this, a host whose sandbox was reaped could resurrect itself
+    on the stale credential and be reported online with no backing
+    sandbox — the opposite of what ``detach_stale_managed_sandbox`` is
+    for.
+    """
+    store = HostStore(db_uri)
+    host_id = "deadbeef1234567890abcdef12345678"
+    registered = store.register_managed_host(
+        host_id=host_id,
+        name="managed-detached",
+        user_id="alice@example.com",
+        token="detached-token",
+        provider="modal",
+        sandbox_id="sb-detached",
+        token_expires_at=now_epoch() + 3600,
+    )
+    assert registered.sandbox_provider == "modal"
+    assert store.detach_stale_managed_sandbox(
+        host_id,
+        sandbox_id="sb-detached",
+        expected_updated_at=registered.updated_at,
+    )
+
+    with pytest.raises(ValueError, match="no longer valid"):
+        store.upsert_on_connect(
+            host_id=host_id,
+            name="managed-detached",
+            user_id="alice@example.com",
+            managed_token="detached-token",
+        )

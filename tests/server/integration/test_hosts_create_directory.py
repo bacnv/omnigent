@@ -540,3 +540,86 @@ async def test_clone_repository_rejects_bad_input_before_sending(
         assert response.status_code == 400, body
         assert secret not in response.text
     assert received == []
+
+
+async def test_create_directory_admin_owned_allowed_regular_denied(
+    mkdir_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admin-owned host mkdir is allowed; regular cross-owner still 403s."""
+
+    from omnigent.server.auth import AuthProvider
+    from omnigent.stores.permission_store.sqlalchemy_store import (
+        SqlAlchemyPermissionStore,
+    )
+
+    _app, _reg, host_store, conv_store = mkdir_app
+
+    class _Stub(AuthProvider):
+        def get_user_id(self, request: Any) -> str | None:
+            return request.headers.get("X-Test-User")
+
+    auth = _Stub()
+    import omnigent.server.routes.hosts as hosts_routes
+
+    async def _created_directory(**_kwargs: object) -> dict[str, object]:
+        return {"status": "ok", "path": "/tmp/x", "error": None}
+
+    monkeypatch.setattr(hosts_routes, "_proxy_create_dir", _created_directory)
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    permission_store.ensure_user("admin@example.com")
+    permission_store.set_admin("admin@example.com", True)
+    permission_store.ensure_user("bob@example.com")
+
+    auth_app = FastAPI()
+    registry = HostRegistry()
+    auth_app.include_router(
+        create_host_tunnel_router(registry, host_store, auth_provider=auth),
+        prefix="/v1",
+    )
+    auth_app.include_router(
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=auth,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+    )
+
+    admin_host_id = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+    host_store.upsert_on_connect(
+        host_id=admin_host_id,
+        name="admin-laptop",
+        user_id="admin@example.com",
+    )
+    registry.register(
+        admin_host_id,
+        object(),  # type: ignore[arg-type]  # The proxy is stubbed below.
+        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="admin-laptop"),
+        owner="admin@example.com",
+    )
+    host_store.upsert_on_connect(
+        host_id="f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6",
+        name="bob-laptop",
+        user_id="bob@example.com",
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=auth_app), base_url="http://test"
+    ) as client:
+        admin_resp = await client.post(
+            "/v1/hosts/e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5/directories",
+            json={"path": "/tmp/x"},
+            headers={"X-Test-User": "alice@example.com"},
+        )
+        deny_resp = await client.post(
+            "/v1/hosts/f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6/directories",
+            json={"path": "/tmp/x"},
+            headers={"X-Test-User": "alice@example.com"},
+        )
+
+    assert admin_resp.status_code == 200, admin_resp.text
+    assert deny_resp.status_code == 403, deny_resp.text
