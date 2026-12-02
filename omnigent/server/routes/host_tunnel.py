@@ -273,6 +273,10 @@ def create_host_tunnel_router(
         # ``accept()``.
         managed_token = ws.headers.get(MANAGED_HOST_TOKEN_HEADER)
         managed_token_ttl_s = None
+        # A resolved launch token proves a credential-bearing peer, not that
+        # this machine is a server-provisioned sandbox: an external host can
+        # reconnect on its own token. Provenance comes from the persisted row.
+        registered_sandbox = False
         if managed_token is not None:
             # A managed-host launch token is an explicit credential: when
             # presented, it must resolve — never fall through to user auth
@@ -288,7 +292,8 @@ def create_host_tunnel_router(
                 await ws.close(code=4004, reason="unauthenticated")
                 return
             tunnel_owner = managed.user_id
-            if sandbox_config is not None:
+            registered_sandbox = managed.sandbox_provider is not None
+            if registered_sandbox and sandbox_config is not None:
                 provider_config = sandbox_config.for_provider(managed.sandbox_provider)
                 if (
                     provider_config is None
@@ -430,10 +435,12 @@ def create_host_tunnel_router(
                 return
 
             stage = "duplicate_host"
-            # Server-provisioned sandboxes are replaced by the server itself.
+            # Server-provisioned sandboxes are replaced by the server itself;
+            # an external host reconnecting on its token is an ordinary peer
+            # and keeps the older-duplicate guard.
             newer = (
                 None
-                if managed_token is not None
+                if registered_sandbox
                 else host_registry.live_newer_duplicate(
                     host_id,
                     frame,
@@ -489,9 +496,14 @@ def create_host_tunnel_router(
                 ws,
                 frame,
                 owner=tunnel_owner,
-                # A resolved launch token is proof this is a server-provisioned
-                # sandbox, not a user machine reconnecting on a managed host id.
-                registered_with_managed_token=managed_token is not None,
+                # A resolved launch token AND a persisted sandbox generation:
+                # the token alone is not proof, since an external host can
+                # reconnect on a launch token of its own, while a user machine
+                # reconnecting a managed host id under ordinary login keeps
+                # the provider marker but is not a sandbox.
+                registered_with_managed_token=(
+                    managed_token is not None and persisted_host.sandbox_provider is not None
+                ),
             )
             # Delivered on the handshake, never persisted: a replica that just
             # started learns the host's gateway backing here, so a server

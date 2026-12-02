@@ -23,12 +23,14 @@ class _FakeHost:
         *,
         status: str = "online",
         updated_at: int | None = None,
+        sandbox_provider: str | None = None,
     ) -> None:
         self.host_id = "host_1"
         self.name = "admin-host"
         self.user_id = user_id
         self.status = status
         self.updated_at = now_epoch() if updated_at is None else updated_at
+        self.sandbox_provider = sandbox_provider
 
 
 class _FakeHostStore:
@@ -74,6 +76,33 @@ async def test_validate_existing_host_workspace_allows_admin_owned_host(
         permission_store=perms,
     )
     assert result == "/tmp/canonical"
+
+
+@pytest.mark.asyncio
+async def test_validate_existing_host_workspace_rejects_admin_owned_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The admin grant shares external machines, not private sandboxes."""
+    host = _FakeHost(user_id="admin@example.com", sandbox_provider="modal")
+    perms = _FakePermissionStore(admins={"admin@example.com"})
+
+    async def _fake_validate_workspace(**kwargs: object) -> str:
+        raise AssertionError("validate_workspace should not be reached")
+
+    monkeypatch.setattr(_workspace_validation, "validate_workspace", _fake_validate_workspace)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await scv.validate_existing_host_workspace(
+            user_id="bob@example.com",
+            host_id="host_1",
+            workspace="/tmp/x",
+            agent=SimpleNamespace(bundle_location=None),
+            agent_cache=SimpleNamespace(),
+            host_store=_FakeHostStore(host),
+            host_registry=SimpleNamespace(get=lambda _host_id: object()),
+            permission_store=perms,
+        )
+    assert exc_info.value.status_code == 403
 
 
 @pytest.mark.asyncio

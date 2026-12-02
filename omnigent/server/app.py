@@ -5870,7 +5870,6 @@ def create_app(
                 host_registry,
                 host_store,
                 auth_provider=auth_provider,
-                permission_store=permission_store,
             ),
             prefix="/v1",
             tags=["hosts"],

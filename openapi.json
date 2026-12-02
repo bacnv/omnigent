@@ -20265,7 +20265,7 @@
     },
     "/v1/hosts": {
       "get": {
-        "description": "List all hosts owned by the authenticated user.\n\nReturns both online and offline hosts, with live runner\ninformation for online hosts.\n\n**Returns:** `{\"hosts\": [...]}` with host details \u2014 `host_id`, `name`, `owner`, `status`, `sandbox_provider`, `configured_harnesses`, and `gateway_inference` (`None` when no connected host has reported it to this replica).",
+        "description": "List the caller's hosts and external hosts owned by admins.\n\nReturns both online and offline hosts, with live runner\ninformation for online hosts.\n\n**Returns:** `{\"hosts\": [...]}` with host details \u2014 `host_id`, `name`, `owner`, `status`, `sandbox_provider`, `configured_harnesses`, and `gateway_inference` (`None` when no connected host has reported it to this replica).",
         "operationId": "list_hosts_v1_hosts_get",
         "responses": {
           "200": {
@@ -20473,7 +20473,7 @@
     },
     "/v1/hosts/{host_id}/directories": {
       "post": {
-        "description": "Create a new directory on a host.\n\nBacks the Web UI workspace picker's \"New folder\" action so a\nuser can make a fresh directory to start a session in without\ndropping to a terminal. Owner-scoped exactly like the\nfilesystem browse endpoints (`GET /v1/hosts/{id}/filesystem`):\nthe host owner, or any authenticated user when the host's owner\nis an admin, can create directories, and \u2014 like browse \u2014 this is\nNOT scoped to a session. The workspace-boundary check still runs\nat session-create time, so creating a directory here does not by\nitself grant an agent access to it.\n\n**Parameters**\n\n- `body` \u2014 Request body carrying the absolute (or tilde-prefixed) `path` to create.\n\n**Returns:** `{\"object\": \"directory\", \"path\": \"<created abs path>\"}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by caller (or owner is not admin), 409 if host is offline or the directory could not be created (already exists / permission denied), 400 on path validation, 504 on host timeout, 502 on host I/O failure.",
+        "description": "Create a new directory on a host.\n\nBacks the Web UI workspace picker's \"New folder\" action so a\nuser can make a fresh directory to start a session in without\ndropping to a terminal. Owner-scoped exactly like the\nfilesystem browse endpoints (`GET /v1/hosts/{id}/filesystem`):\nthe host owner, or any authenticated user on an admin-owned\nexternal host, can create directories. Like browse, this is\nnot scoped to a session. The workspace-boundary check still runs\nat session-create time, so creating a directory here does not by\nitself grant an agent access to it.\n\n**Parameters**\n\n- `body` \u2014 Request body carrying the absolute (or tilde-prefixed) `path` to create.\n\n**Returns:** `{\"object\": \"directory\", \"path\": \"<created abs path>\"}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if host is not accessible, 409 if host is offline or the directory could not be created (already exists / permission denied), 400 on path validation, 504 on host timeout, 502 on host I/O failure.",
         "operationId": "create_host_directory_v1_hosts__host_id__directories_post",
         "parameters": [
           {
@@ -20622,7 +20622,7 @@
     },
     "/v1/hosts/{host_id}/filesystem/{path}": {
       "get": {
-        "description": "List the contents of a directory on a host.\n\nUsed by the Web UI's directory picker (and stat-style\nexistence checks) to render the host's filesystem before\nany runner exists. Owner-scoped: the host owner, or any\nauthenticated user when the host's owner is an admin, can\nbrowse. NOT scoped to a session \u2014 this endpoint exposes\nthe entire host filesystem to the owner (or any authenticated\nuser when the owner is an admin) per\n`designs/SESSION_WORKSPACE_SELECTION.md` \"Security surface\".\n\n**Returns:** `{\"object\": \"list\", \"data\": [...], \"has_more\": bool}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 (host or path missing), 403 (not owner; owner not admin), 409 (offline), 400 (path validation), 504 (timeout), 502 (host I/O).",
+        "description": "List the contents of a directory on a host.\n\nUsed by the Web UI's directory picker (and stat-style\nexistence checks) to render the host's filesystem before\nany runner exists. The host owner can browse, as can any\nauthenticated user on an admin-owned external host. This exposes\nthe host filesystem and is not scoped to a session.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...], \"has_more\": bool}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 (host or path missing), 403 (host not accessible), 409 (offline), 400 (path validation), 504 (timeout), 502 (host I/O).",
         "operationId": "list_host_filesystem_v1_hosts__host_id__filesystem__path__get",
         "parameters": [
           {
@@ -21652,7 +21652,7 @@
     },
     "/v1/hosts/{host_id}/worktrees": {
       "get": {
-        "description": "List the git worktrees of a repository on a host.\n\nUsed by the Web UI's new-session worktree picker to show the\nworktrees a session can start in directly. Owner-scoped exactly\nlike the filesystem browse endpoints (host owner, or any\nauthenticated user when the host's owner is an admin); NOT\nscoped to a session. A path that is not a git repository is\nreported as 400 so the picker can quietly fall back to \"no\nworktrees\".\n\n**Returns:** `{\"object\": \"list\", \"data\": [{path, branch, is_main, detached, updated_at?}, ...]}` (main first).\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by caller (or owner is not admin), 409 if host is offline/unresponsive, 400 on path validation or a non-git path.",
+        "description": "List the git worktrees of a repository on a host.\n\nUsed by the Web UI's new-session worktree picker to show the\nworktrees a session can start in directly. Like filesystem browse,\nthe host owner or any authenticated user on an admin-owned external\nhost can list worktrees. A path that is not a git repository is\nreported as 400 so the picker can quietly fall back to \"no\nworktrees\".\n\n**Returns:** `{\"object\": \"list\", \"data\": [{path, branch, is_main, detached, updated_at?}, ...]}` (main first).\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if host is not accessible, 409 if host is offline or unresponsive, 400 on path validation or a non-git path.",
         "operationId": "list_host_worktrees_v1_hosts__host_id__worktrees_get",
         "parameters": [
           {

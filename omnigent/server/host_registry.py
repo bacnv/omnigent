@@ -63,6 +63,13 @@ _logger = logging.getLogger(__name__)
 _expected_host_owner: ContextVar[AccountAuthority | None] = ContextVar(
     "expected_host_owner", default=None
 )
+# One host registration a scheduled fire was explicitly authorized to reach,
+# when it is not the actor's own (an admin-owned external host). The task
+# owner's account authority is unchanged; only host RPCs to this id pass the
+# owner fence. Never set outside the authorized fire's scope.
+_authorized_host: ContextVar[tuple[str, AccountAuthority | None] | None] = ContextVar(
+    "authorized_host", default=None
+)
 
 
 @contextmanager
@@ -74,6 +81,31 @@ def host_owner_scope(user_id: str | None, generation: str | None) -> Iterator[No
         yield
     finally:
         _expected_host_owner.reset(token)
+
+
+@contextmanager
+def authorized_host_scope(
+    host_id: str, user_id: str | None, generation: str | None
+) -> Iterator[None]:
+    """Admit RPCs to one host registration an outer scope did not already allow.
+
+    For a scheduled fire whose task owner may use another user's admin-owned
+    host: the surrounding :func:`host_owner_scope` still holds the task
+    owner, so session, grant, and account paths keep that authority. The
+    registry's owner fences additionally accept *host_id* registered to
+    ``(user_id, generation)`` for the duration. Never used to reach a
+    server-managed sandbox.
+    """
+    owner = (
+        AccountAuthority(user_id, generation, current_workspace_id())
+        if user_id is not None
+        else None
+    )
+    token = _authorized_host.set((_canonical_host_id(host_id), owner))
+    try:
+        yield
+    finally:
+        _authorized_host.reset(token)
 
 
 def _canonical_host_id(host_id: str) -> str:
@@ -1048,11 +1080,19 @@ class HostRegistry:
             replaced or its owner does not match captured authority.
         """
         expected = _expected_host_owner.get()
+        authorized = _authorized_host.get()
         if (
             expected is not None
             and expected.workspace_id == current_workspace_id()
             and (conn.workspace_id, conn.owner, conn.account_generation)
             != (expected.workspace_id, expected.user_id, expected.generation)
+            and not (
+                authorized is not None
+                and authorized[1] is not None
+                and authorized[0] == _canonical_host_id(conn.host_id)
+                and (conn.workspace_id, conn.owner, conn.account_generation)
+                == (authorized[1].workspace_id, authorized[1].user_id, authorized[1].generation)
+            )
         ):
             raise ConnectionError(f"host {conn.host_id!r} account ownership changed")
         actor = current_account_user()

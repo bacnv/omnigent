@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from omnigent.db.utils import builtin_agent_id
@@ -49,7 +49,10 @@ def _seed_claude_agent(db_uri: str) -> str:
     [
         ("alice@example.com", "alice@example.com", False, 201),
         ("alice@example.com", "bob@example.com", False, 403),
-        ("admin@example.com", "bob@example.com", True, 201),
+        # Importing binds a host's own transcript file, so it stays owner-only
+        # even when the host's owner is an admin (the shared-host grant covers
+        # normal use, not another account's local history).
+        ("admin@example.com", "bob@example.com", True, 403),
         (None, "alice@example.com", False, 404),
     ],
 )
@@ -1233,6 +1236,53 @@ def _host_import_client(db_uri: str, host_registry: HostRegistry) -> httpx.Async
         )
 
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+def _host_import_client_for(db_uri: str, caller: str) -> httpx.AsyncClient:
+    """Mount the imports router as a multi-user server answering as *caller*."""
+    app = FastAPI()
+    app.include_router(
+        create_imports_router(
+            SqlAlchemyConversationStore(db_uri),
+            SqlAlchemyAgentStore(db_uri),
+            host_registry=HostRegistry(),
+            host_store=HostStore(db_uri),
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        ),
+        prefix="/v1",
+    )
+
+    @app.exception_handler(OmnigentError)
+    async def _handle(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(HTTPException)
+    async def _handle_http(_request: Request, exc: HTTPException) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Forwarded-Email": caller},
+    )
+
+
+async def test_local_import_stays_owner_only_for_an_admin_owned_host(db_uri: str) -> None:
+    """A host's own transcripts are owner-only even when its owner is an admin."""
+    host_id = "11112222333344445555666677778888"
+    HostStore(db_uri).upsert_on_connect(host_id, "admin-laptop", "admin@example.com")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin@example.com", is_admin=True)
+    async with _host_import_client_for(db_uri, "bob@example.com") as client:
+        res = await client.post(
+            "/v1/imports/local",
+            json={"host_id": host_id, "source": "all", "limit": 5},
+        )
+    assert res.status_code == 403, res.text
+    assert res.json()["detail"] == "not your host"
 
 
 async def test_import_local_live_host_off_replica_is_wrong_replica(

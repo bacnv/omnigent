@@ -798,12 +798,18 @@ class HostStore:
                 .values(updated_at=updated_at)
             )
             if managed_token is not None:
+                # Mirrors upsert_on_connect's generation fence: a managed host
+                # must still hold its sandbox; an external host revalidates on
+                # the credential alone (or a token-authenticated reconnect
+                # never refreshes liveness and ages out).
                 statement = statement.where(
                     SqlHost.token_hash == hash_host_launch_token(managed_token),
                     SqlHost.token_expires_at.is_not(None),
                     SqlHost.status == encode_host_status("online"),
-                    SqlHost.sandbox_provider.is_not(None),
-                    SqlHost.sandbox_id.is_not(None),
+                    or_(
+                        SqlHost.sandbox_provider.is_(None),
+                        SqlHost.sandbox_id.is_not(None),
+                    ),
                     or_(
                         SqlHost.terminating_sandbox_id.is_(None),
                         SqlHost.terminating_sandbox_id != SqlHost.sandbox_id,

@@ -2434,6 +2434,111 @@ async def test_admin_owned_host_both_preflights_agree_on_allow(
 
 
 @pytest.mark.asyncio
+async def test_admin_owned_managed_sandbox_is_not_shared_with_a_task_owner() -> None:
+    """The admin grant covers an external machine, not the admin's sandbox."""
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        permission_store=FakePermissionStore(admins={"admin@example.com"}),
+        host_store=FakeHostStore(
+            {"host_1": _FakeHost("host_1", "admin@example.com", sandbox_provider="modal")}
+        ),
+        host_registry=FakeHostRegistry(online={"host_1"}),
+    )
+    task = _task(user_id="alice@example.com")
+
+    preflight = fire_mod._make_connected_host_preflight(deps)
+    with pytest.raises(fire_mod._CannotLaunchScheduledFire) as exc_info:
+        await preflight(task)
+    assert exc_info.value.error_code == "host_not_owned"
+
+
+@pytest.mark.asyncio
+async def test_non_admin_cross_owner_host_is_not_reachable_by_a_fire() -> None:
+    """Only an admin-owned external host is shared; a regular user's is not."""
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        permission_store=FakePermissionStore(),
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", "bob@example.com")}),
+        host_registry=FakeHostRegistry(online={"host_1"}),
+    )
+    task = _task(user_id="alice@example.com")
+
+    preflight = fire_mod._make_connected_host_preflight(deps)
+    with pytest.raises(fire_mod._CannotLaunchScheduledFire) as exc_info:
+        await preflight(task)
+    assert exc_info.value.error_code == "host_not_owned"
+
+
+@pytest.mark.asyncio
+async def test_admin_owned_host_scope_admits_the_registry_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fire on an admin-owned host reaches its tunnel under the widened scope.
+
+    The shared host grant is not just a preflight answer: the registry's
+    owner fence (``send_text``) otherwise rejects every RPC a fire makes to a
+    host registered to the admin, so the run fails after being authorized.
+    """
+    from omnigent.server.host_registry import HostRegistry, host_owner_scope
+
+    registry = HostRegistry()
+    conn = registry.register("host_1", _RegistryWebSocket(), _hello(), owner="admin@example.com")
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        permission_store=FakePermissionStore(admins={"admin@example.com"}),
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", "admin@example.com")}),
+        host_registry=registry,
+    )
+    task = _task(user_id="alice@example.com")
+
+    with host_owner_scope(task.user_id, task.account_generation):
+        with pytest.raises(ConnectionError):
+            registry.send_text(conn, '{"kind": "host.stat"}')
+        async with fire_mod._authorized_shared_host_scope(deps, task, "host_1"):
+            registry.send_text(conn, '{"kind": "host.stat"}')
+
+    assert conn.outbound_queue.get_nowait() is not None
+
+
+@pytest.mark.asyncio
+async def test_regular_cross_owner_host_scope_is_not_widened() -> None:
+    """Denied hosts get no scope, so the registry fence still refuses them."""
+    from omnigent.server.host_registry import HostRegistry, host_owner_scope
+
+    registry = HostRegistry()
+    conn = registry.register("host_1", _RegistryWebSocket(), _hello(), owner="bob@example.com")
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        permission_store=FakePermissionStore(),
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", "bob@example.com")}),
+        host_registry=registry,
+    )
+    task = _task(user_id="alice@example.com")
+
+    with host_owner_scope(task.user_id, task.account_generation):
+        async with fire_mod._authorized_shared_host_scope(deps, task, "host_1"):
+            with pytest.raises(ConnectionError):
+                registry.send_text(conn, '{"kind": "host.stat"}')
+
+
+class _RegistryWebSocket:
+    """A no-op WebSocket for registry tests (frames are queued, not sent)."""
+
+    async def send_text(self, data: str) -> None:
+        del data
+
+    async def receive_text(self) -> str:
+        await asyncio.sleep(3600)
+        return ""
+
+
+def _hello() -> Any:
+    from omnigent.host.frames import HostHelloFrame
+
+    return HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="admin-laptop")
+
+
+@pytest.mark.asyncio
 async def test_missing_host_still_host_not_found() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(user_id="alice@example.com")})

@@ -35,6 +35,7 @@ class _FakeHost:
     user_id: str = "alice"
     status: str = "online"
     updated_at: int = field(default_factory=now_epoch)
+    sandbox_provider: str | None = None
 
 
 @dataclass
@@ -134,6 +135,33 @@ class TestResolveHostOwner:
                 permission_store=perms,  # type: ignore[arg-type]
             )
         assert exc_info.value.status_code == 403
+
+    def test_admin_owned_managed_sandbox_stays_private(self) -> None:
+        """The admin grant shares an admin's external machine, not their sandbox."""
+        host = _FakeHost(host_id="host_1", user_id="admin@example.com", sandbox_provider="modal")
+        store = _FakeHostStore(hosts={"host_1": host})
+        perms = _FakePermissionStore(admins={"admin@example.com"})
+        with pytest.raises(HTTPException) as exc_info:
+            resolve_host_owner(
+                user_id="alice",
+                host_id="host_1",
+                host_store=store,
+                permission_store=perms,  # type: ignore[arg-type]
+            )
+        assert exc_info.value.status_code == 403
+
+    def test_admin_owns_managed_sandbox_themselves(self) -> None:
+        """A managed sandbox's owner still reaches it (no admin check needed)."""
+        host = _FakeHost(host_id="host_1", user_id="admin@example.com", sandbox_provider="modal")
+        store = _FakeHostStore(hosts={"host_1": host})
+        perms = _FakePermissionStore(admins={"admin@example.com"})
+        result = resolve_host_owner(
+            user_id="admin@example.com",
+            host_id="host_1",
+            host_store=store,
+            permission_store=perms,  # type: ignore[arg-type]
+        )
+        assert result.host_id == "host_1"
 
     def test_missing_permission_store_keeps_strict_ownership(self) -> None:
         host = _FakeHost(host_id="host_1", user_id="admin@example.com")

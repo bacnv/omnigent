@@ -422,13 +422,15 @@ def create_imports_router(
             # constraint), so only set host_id when one is recorded.
             if host_id is not None:
                 # Host ownership must still hold when the import is persisted.
+                # Importing a host's own transcripts stays owner-only: the
+                # admin-owned-host grant is for normal use of the machine, not
+                # for reading another account's local history.
                 if host_store is not None:
                     await asyncio.to_thread(
                         resolve_host_owner,
                         user_id=user_id,
                         host_id=host_id,
                         host_store=host_store,
-                        permission_store=permission_store,
                     )
                 create_kwargs["host_id"] = host_id
         if project_id is not None:
@@ -573,11 +575,12 @@ def create_imports_router(
             )
         user_id = require_user(request, auth_provider)
         # Owns-host check + live connection, mirroring the runner-launch path.
+        # A host's own transcripts are read off its disk, so this stays
+        # owner-only even when the host's owner is an admin.
         host = resolve_host_owner(
             user_id=user_id,
             host_id=body.host_id,
             host_store=host_store,
-            permission_store=permission_store,
         )
         host_conn = host_registry.get(body.host_id)
         if host_conn is None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import threading
 import time
@@ -59,7 +60,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.mcp_tools import create_mcp_tools_router
 from omnigent.server.routes.skill_content import create_skill_content_router
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HostStore, hash_host_launch_token
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, wait_for_tunnel_registration
@@ -1747,6 +1748,52 @@ async def test_managed_token_authenticates_as_record_owner(
     assert host.status == "online"
     # The managed binding survives the connect upsert.
     assert host.sandbox_id == "sb-tunnel-1"
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    # A genuine sandbox proves itself with its token AND holds a provider
+    # generation; only then may the default-public policy count it managed.
+    assert conn.registered_with_managed_token is True
+
+
+async def test_external_host_with_launch_token_is_not_a_managed_sandbox(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    db_uri: str,
+) -> None:
+    """A physical host reconnecting on its own launch token is not a sandbox.
+
+    ``upsert_on_connect`` accepts the token for an external host (no provider,
+    no sandbox), but the in-memory provenance flag drives sandbox-only
+    behavior (default-public grants, managed startup recovery). Deriving it
+    from the token's presence would misclassify such a machine as a
+    server-provisioned sandbox.
+    """
+    app, registry, store = host_app
+    store.upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
+    registered = store.get_host(_HOST_ID)
+    assert registered is not None
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == _HOST_ID)
+            .values(
+                token_hash=hash_host_launch_token("external-token"),
+                token_expires_at=now_epoch() + 3600,
+            )
+        )
+        session.commit()
+    communicator = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, "external-token"))
+    await communicator.send_input({"type": "websocket.connect"})
+    accepted = await communicator.receive_output(timeout=budget(1.0))
+    assert accepted["type"] == "websocket.accept"
+
+    await _send_hello_and_wait(communicator, registry)
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    assert store.is_online(_HOST_ID)
+    assert conn.registered_with_managed_token is False
+
+    await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+    await communicator.wait(timeout=budget(2.0))
 
 
 async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
@@ -2159,6 +2206,85 @@ async def test_startup_gates_before_dispatch(
     assert not conn.pending_harness_startup
     if state != "offline":
         assert await peer.receive_nothing(timeout=0.01)
+
+
+async def test_startup_settings_stay_owner_only_for_an_admin_owned_host(
+    db_uri: str,
+) -> None:
+    """Raw launch settings are the host owner's, admin-owned or not.
+
+    The shared admin grant covers normal use of the machine; reading the
+    owner's configured invocation and env-wrapper variables does not.
+    """
+    import httpx
+    from fastapi.responses import JSONResponse
+
+    from omnigent.errors import OmnigentError
+    from omnigent.host.frames import CAP_HARNESS_STARTUP, HostHarnessStartupFrame
+    from omnigent.server.routes.harness_startup import create_harness_startup_router
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    app, registry, store = _owned_app(db_uri, authed_user="admin@example.com")
+    auth = _FixedAuthProvider("admin@example.com")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin@example.com", is_admin=True)
+    app.include_router(
+        create_harness_startup_router(registry, store, auth_provider=auth), prefix="/v1"
+    )
+
+    @app.exception_handler(OmnigentError)
+    async def error_handler(request, exc):
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    peer = await _connect_route(app, _TUNNEL_PATH)
+    try:
+        await _send_hello_and_wait(peer, registry)
+        conn = registry.get(_HOST_ID)
+        conn.hello.capabilities.append(CAP_HARNESS_STARTUP)
+        auth.get_user_id = lambda request: "bob@example.com"  # type: ignore[method-assign]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/startup")
+            assert response.status_code == 403
+            assert not conn.pending_harness_startup
+            assert await peer.receive_nothing(timeout=0.01)
+
+            # The owner still reads their own settings.
+            auth.get_user_id = lambda request: "admin@example.com"  # type: ignore[method-assign]
+            task = asyncio.create_task(
+                client.get(f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/startup")
+            )
+            outbound = await peer.receive_output(timeout=budget(2.0))
+            while outbound["type"] != "websocket.send":
+                outbound = await peer.receive_output(timeout=budget(2.0))
+            frame = decode_host_frame(outbound["text"])
+            assert isinstance(frame, HostHarnessStartupFrame)
+            await peer.send_input(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps(
+                        {
+                            "kind": "host.harness_startup_result",
+                            "request_id": frame.request_id,
+                            "startup": {
+                                "command": "claude",
+                                "resolved_path": None,
+                                "command_source": "default",
+                                "arg_count": 0,
+                                "args": [],
+                                "configured_command": None,
+                                "configured_args": None,
+                                "environment": None,
+                            },
+                        }
+                    ),
+                }
+            )
+            assert (await task).status_code == 200
+    finally:
+        if not peer.future.done():
+            await peer.send_input({"type": "websocket.disconnect", "code": 1000})
+        await peer.wait(timeout=budget(2.0))
 
 
 @pytest.mark.parametrize(

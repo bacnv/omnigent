@@ -2665,6 +2665,73 @@ def test_external_host_reconnects_without_a_sandbox(db_uri: str) -> None:
     assert store.resolve_launch_token(host_id, token) is not None
 
 
+def test_external_token_heartbeat_keeps_the_host_live(db_uri: str) -> None:
+    """An external host's token heartbeat refreshes liveness, as a user host's does.
+
+    The tunnel's heartbeat passes its launch token on every ping. Gating that
+    write on a sandbox generation (which an external host never has) drops
+    every refresh, so a healthy machine ages out of ``host_is_live`` while its
+    tunnel is still up.
+    """
+    store = HostStore(db_uri)
+    host_id = "c0ffee1234567890abcdef1234567891"
+    token = "external-heartbeat-token"
+    store.upsert_on_connect(host_id=host_id, name="laptop", user_id="alice@example.com")
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == host_id)
+            .values(
+                token_hash=hash_host_launch_token(token),
+                token_expires_at=now_epoch() + 3600,
+                updated_at=now_epoch() - 10_000,
+            )
+        )
+        session.commit()
+    store.upsert_on_connect(
+        host_id=host_id, name="laptop", user_id="alice@example.com", managed_token=token
+    )
+    _set_updated_at(db_uri, host_id, now_epoch() - 10_000)
+
+    store.heartbeat(host_id, managed_token=token)
+
+    fetched = store.get_host(host_id)
+    assert fetched is not None
+    assert fetched.updated_at >= now_epoch() - 5
+    assert host_is_live(fetched)
+
+
+def test_managed_token_heartbeat_still_requires_an_active_generation(db_uri: str) -> None:
+    """A detached managed generation's heartbeat must not keep it live."""
+    store = HostStore(db_uri)
+    host_id = "c0ffee1234567890abcdef1234567892"
+    registered = store.register_managed_host(
+        host_id=host_id,
+        name="managed-detached",
+        user_id="alice@example.com",
+        token="detached-token",
+        provider="modal",
+        sandbox_id="sb-detached",
+        token_expires_at=now_epoch() + 3600,
+    )
+    store.upsert_on_connect(
+        host_id, "managed-detached", "alice@example.com", managed_token="detached-token"
+    )
+    assert store.detach_stale_managed_sandbox(
+        host_id,
+        sandbox_id="sb-detached",
+        expected_updated_at=registered.updated_at,
+    )
+    before = store.get_host(host_id)
+    assert before is not None
+
+    store.heartbeat(host_id, managed_token="detached-token")
+
+    after = store.get_host(host_id)
+    assert after is not None
+    assert after.updated_at == before.updated_at
+
+
 def test_managed_host_without_sandbox_still_refuses_to_reconnect(db_uri: str) -> None:
     """
     The relaxed predicate must not weaken the managed host's generation

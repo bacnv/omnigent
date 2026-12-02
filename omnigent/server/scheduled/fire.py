@@ -68,7 +68,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -99,7 +99,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.bundles import agent_for_user
-from omnigent.server.host_registry import host_owner_scope
+from omnigent.server.host_registry import authorized_host_scope, host_owner_scope
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
     managed_repo_labels,
@@ -806,6 +806,24 @@ async def _run_fire(
 
 
 async def _run_fire_for_task(
+    deps: FireDeps,
+    task: ScheduledTask,
+    fire_dispatch: _FireDispatch,
+    recorder: _FireRecorder,
+) -> None:
+    """Run a task with the host registration its owner was authorized to use.
+
+    A pinned connected host may belong to an admin; the task owner may use it
+    (the same grant the interactive routes apply), so the host RPCs below are
+    admitted for that one registration while the task's own authority —
+    account, grants, session ownership — stays its owner's.
+    """
+    shared_host_id = task.host_id if task.execution_target == "connected_host" else None
+    async with _authorized_shared_host_scope(deps, task, shared_host_id):
+        await _run_fire_under_host_scope(deps, task, fire_dispatch, recorder)
+
+
+async def _run_fire_under_host_scope(
     deps: FireDeps,
     task: ScheduledTask,
     fire_dispatch: _FireDispatch,
@@ -2616,6 +2634,23 @@ async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: s
     host. When ``user_id`` is ``None`` (single-user / auth disabled) the owner
     check is skipped, matching the preflight and the rest of the server.
     """
+    host = await _load_authorized_pinned_host(deps, task, host_id)
+    if host.sandbox_provider is not None:
+        raise _CannotLaunchScheduledFire(
+            "automations cannot use an existing sandbox; select a new sandbox for each run",
+            error_code="existing_sandbox_not_allowed",
+        )
+
+
+async def _load_authorized_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: str) -> Any:
+    """Load a connected host its task owner may use, or refuse the fire.
+
+    ``host_not_found``, ``host_not_owned`` (another user's, with no admin
+    grant for it), and ``host_authority_revoked`` (same owner, rotated
+    registration) are the refusals. See :func:`_authorize_pinned_host`.
+
+    :returns: The host row the task owner is authorized to use.
+    """
     if deps.host_store is None:
         raise _CannotLaunchScheduledFire(
             "connected host registry/store is not configured",
@@ -2629,11 +2664,14 @@ async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: s
         )
     if task.user_id is not None:
         if host.user_id != task.user_id:
-            # An admin-owned host is usable by any task owner; ``is_admin``
+            # An admin-owned EXTERNAL host is usable by any task owner. A
+            # server-managed sandbox stays its owner's, and ``is_admin``
             # already answers False for a deleted row, so a revoked admin
             # falls through to host_not_owned rather than being reachable.
-            admin_ok = deps.permission_store is not None and await asyncio.to_thread(
-                deps.permission_store.is_admin, host.user_id
+            admin_ok = (
+                host.sandbox_provider is None
+                and deps.permission_store is not None
+                and await asyncio.to_thread(deps.permission_store.is_admin, host.user_id)
             )
             if not admin_ok:
                 raise _CannotLaunchScheduledFire(
@@ -2647,11 +2685,32 @@ async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: s
                 f"connected host {host_id!r} belongs to a different account registration",
                 error_code="host_authority_revoked",
             )
-    if host.sandbox_provider is not None:
-        raise _CannotLaunchScheduledFire(
-            "automations cannot use an existing sandbox; select a new sandbox for each run",
-            error_code="existing_sandbox_not_allowed",
-        )
+    return host
+
+
+@contextlib.asynccontextmanager
+async def _authorized_shared_host_scope(
+    deps: FireDeps,
+    task: ScheduledTask,
+    host_id: str | None,
+) -> AsyncIterator[None]:
+    """Admit the fire's host RPCs to an admin-owned external *host_id*.
+
+    The task's authority stays its owner's; only the registry's host-owner
+    fence is widened, to the one registration the owner is authorized to use
+    (the same check the preflight applies). A host the fire may not use is
+    not widened: the preflight then records the refusal as a failed run.
+    """
+    if host_id is not None and task.user_id is not None:
+        try:
+            host = await _load_authorized_pinned_host(deps, task, host_id)
+        except _CannotLaunchScheduledFire:
+            host = None
+        if host is not None and host.user_id != task.user_id:
+            with authorized_host_scope(host_id, host.user_id, host.account_generation):
+                yield
+            return
+    yield
 
 
 def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
@@ -3450,12 +3509,13 @@ class ClaimedRunExecutor:
                 )
                 return
             if task.kind == "timer":
-                await _fire_timer(
-                    self._deps,
-                    task,
-                    recorder,
-                    self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
-                )
+                async with _authorized_shared_host_scope(self._deps, task, task.host_id):
+                    await _fire_timer(
+                        self._deps,
+                        task,
+                        recorder,
+                        self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
+                    )
                 return
             await _run_fire_for_task(self._deps, task, self._fire_dispatch, recorder)
 

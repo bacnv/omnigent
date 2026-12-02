@@ -499,6 +499,39 @@ def test_send_text_raises_if_connection_replaced() -> None:
         registry.send_text(old_conn, '{"kind": "test"}')
 
 
+def test_host_owner_scope_refuses_another_users_host() -> None:
+    """A scheduled fire may not reach a registration its owner scope excludes."""
+    from omnigent.server.host_registry import host_owner_scope
+
+    registry = HostRegistry()
+    conn = registry.register("host_shared", FakeWebSocket(), _make_hello(), owner="admin")
+
+    with host_owner_scope("alice", None):
+        with pytest.raises(ConnectionError, match="account ownership changed"):
+            registry.send_text(conn, '{"kind": "test"}')
+        assert conn.outbound_queue.empty()
+
+
+def test_authorized_host_scope_admits_one_explicitly_granted_host() -> None:
+    """The authorized scope widens the fence for exactly the named registration."""
+    from omnigent.server.host_registry import authorized_host_scope, host_owner_scope
+
+    registry = HostRegistry()
+    admin_conn = registry.register("host_admin", FakeWebSocket(), _make_hello(), owner="admin")
+    other_conn = registry.register("host_other", FakeWebSocket(), _make_hello(), owner="carol")
+
+    with host_owner_scope("alice", None):
+        with authorized_host_scope("host_admin", "admin", None):
+            registry.send_text(admin_conn, '{"kind": "launch"}')
+            # Only the named host, and only its actual owner, is admitted.
+            with pytest.raises(ConnectionError):
+                registry.send_text(other_conn, '{"kind": "launch"}')
+        with pytest.raises(ConnectionError):
+            registry.send_text(admin_conn, '{"kind": "launch"}')
+
+    assert admin_conn.outbound_queue.get_nowait() is not None
+
+
 def test_get_returns_none_for_unknown() -> None:
     """
     Verify that get() returns None for a host that was never

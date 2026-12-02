@@ -984,7 +984,7 @@ def create_hosts_router(
 
     @router.get("/hosts")
     async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
-        """List all hosts owned by the authenticated user.
+        """List the caller's hosts and external hosts owned by admins.
 
         Returns both online and offline hosts, with live runner
         information for online hosts.
@@ -1007,6 +1007,11 @@ def create_hosts_router(
                 accounts = await asyncio.to_thread(permission_store.list_users)
                 owners.update(a.id for a in accounts if a.is_admin)
             hosts = await asyncio.to_thread(host_store.list_hosts_for_owners, list(owners))
+            # Admin-owned hosts are shared only as external machines; their
+            # server-managed sandboxes stay private to the admin.
+            hosts = [
+                host for host in hosts if host.user_id == user_id or host.sandbox_provider is None
+            ]
 
         # One clock for the whole batch so every host is classified
         # against a consistent "now" (host_is_live's documented idiom).
@@ -1756,12 +1761,9 @@ def create_hosts_router(
 
         Used by the Web UI's directory picker (and stat-style
         existence checks) to render the host's filesystem before
-        any runner exists. Owner-scoped: the host owner, or any
-        authenticated user when the host's owner is an admin, can
-        browse. NOT scoped to a session — this endpoint exposes
-        the entire host filesystem to the owner (or any authenticated
-        user when the owner is an admin) per
-        ``designs/SESSION_WORKSPACE_SELECTION.md`` "Security surface".
+        any runner exists. The host owner can browse, as can any
+        authenticated user on an admin-owned external host. This exposes
+        the host filesystem and is not scoped to a session.
 
         :param request: FastAPI request (for auth).
         :param host_id: Host identifier.
@@ -1775,8 +1777,8 @@ def create_hosts_router(
         :param before: Optional backward pagination cursor.
         :returns: ``{"object": "list", "data": [...], "has_more": bool}``.
         :raises HTTPException: 404 (host or path missing), 403
-            (not owner; owner not admin), 409 (offline), 400 (path
-            validation), 504 (timeout), 502 (host I/O).
+            (host not accessible), 409 (offline), 400 (path validation),
+            504 (timeout), 502 (host I/O).
         """
         # FastAPI's :path converter strips the leading slash from
         # the URL match. Re-add it for POSIX paths; leave tilde,
@@ -1885,9 +1887,9 @@ def create_hosts_router(
         user can make a fresh directory to start a session in without
         dropping to a terminal. Owner-scoped exactly like the
         filesystem browse endpoints (``GET /v1/hosts/{id}/filesystem``):
-        the host owner, or any authenticated user when the host's owner
-        is an admin, can create directories, and — like browse — this is
-        NOT scoped to a session. The workspace-boundary check still runs
+        the host owner, or any authenticated user on an admin-owned
+        external host, can create directories. Like browse, this is
+        not scoped to a session. The workspace-boundary check still runs
         at session-create time, so creating a directory here does not by
         itself grant an agent access to it.
 
@@ -1896,8 +1898,8 @@ def create_hosts_router(
         :param body: Request body carrying the absolute (or
             tilde-prefixed) ``path`` to create.
         :returns: ``{"object": "directory", "path": "<created abs path>"}``.
-        :raises HTTPException: 404 if host not found, 403 if not owned
-            by caller (or owner is not admin), 409 if host is offline or
+        :raises HTTPException: 404 if host not found, 403 if host is not
+            accessible, 409 if host is offline or
             the directory could not be created (already exists / permission
             denied), 400 on path validation, 504 on host timeout, 502 on
             host I/O failure.
@@ -2634,10 +2636,9 @@ def create_hosts_router(
         List the git worktrees of a repository on a host.
 
         Used by the Web UI's new-session worktree picker to show the
-        worktrees a session can start in directly. Owner-scoped exactly
-        like the filesystem browse endpoints (host owner, or any
-        authenticated user when the host's owner is an admin); NOT
-        scoped to a session. A path that is not a git repository is
+        worktrees a session can start in directly. Like filesystem browse,
+        the host owner or any authenticated user on an admin-owned external
+        host can list worktrees. A path that is not a git repository is
         reported as 400 so the picker can quietly fall back to "no
         worktrees".
 
@@ -2647,9 +2648,9 @@ def create_hosts_router(
             worktrees for, e.g. ``"/Users/alice/myrepo"``.
         :returns: ``{"object": "list", "data": [{path, branch,
             is_main, detached, updated_at?}, ...]}`` (main first).
-        :raises HTTPException: 404 if host not found, 403 if not owned
-            by caller (or owner is not admin), 409 if host is
-            offline/unresponsive, 400 on path validation or a non-git path.
+        :raises HTTPException: 404 if host not found, 403 if host is not
+            accessible, 409 if host is offline or unresponsive, 400 on path
+            validation or a non-git path.
         """
         from omnigent.server.routes._host_worktree import (
             WorktreeHostUnavailableError,

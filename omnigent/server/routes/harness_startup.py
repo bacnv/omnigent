@@ -15,7 +15,6 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.stores.host_store import HostStore
-from omnigent.stores.permission_store import PermissionStore
 
 _STARTUP_TIMEOUT_S = 15.0
 
@@ -25,7 +24,6 @@ def create_harness_startup_router(
     host_store: HostStore,
     *,
     auth_provider: AuthProvider | None = None,
-    permission_store: PermissionStore | None = None,
 ) -> APIRouter:
     """Build the launch settings route, mounted under /v1."""
     router = APIRouter()
@@ -34,12 +32,14 @@ def create_harness_startup_router(
     async def get_harness_startup(request: Request, host_id: str, harness: str) -> HarnessStartup:
         """Read host launch defaults, configured invocation, and env-wrapper settings."""
         user_id = require_user(request, auth_provider)
+        # Raw launch settings (env-wrapper variables included) are the host
+        # owner's only: the shared admin-owned-host grant covers normal use,
+        # not reading another account's startup configuration.
         host = await asyncio.to_thread(
             resolve_host_owner,
             user_id=user_id,
             host_id=host_id,
             host_store=host_store,
-            permission_store=permission_store,
         )
         harness = canonicalize_harness(harness) or harness
         if harness not in SUPPORTED_HARNESSES:

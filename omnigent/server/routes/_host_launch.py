@@ -140,10 +140,12 @@ def resolve_host_owner(
 
     A caller who does not own the host is still authorized when the
     host's owner is an admin (``permission_store.is_admin(host.user_id)``)
-    — admin-owned hosts are usable (not just visible) by every
-    authenticated user. This does not touch destructive/registration
-    paths, which call their own owner-only checks directly instead of
-    this function.
+    — admin-owned EXTERNAL hosts are usable (not just visible) by every
+    authenticated user. A server-managed sandbox (``sandbox_provider``
+    set) stays private to its owner: it is a launch target for that
+    user's sessions, not a shared machine. This does not touch
+    destructive/registration paths, which call their own owner-only
+    checks directly instead of this function.
 
     :param user_id: Authenticated caller, e.g. ``"alice@example.com"``,
         or ``None`` when auth is disabled.
@@ -154,14 +156,19 @@ def resolve_host_owner(
         strict ownership), consistent with other auth-disabled paths.
     :returns: The host record the caller is authorized to use.
     :raises HTTPException: 404 if the host is unknown; 403 if it is
-        owned by a different, non-admin user.
+        owned by a different, non-admin user, or is a server-managed
+        sandbox owned by anyone else.
     """
     host = host_store.get_host(host_id)
     if host is None:
         raise HTTPException(status_code=404, detail="host not found")
     if user_id is None or host.user_id == user_id:
         return host
-    if permission_store is not None and permission_store.is_admin(host.user_id):
+    if (
+        host.sandbox_provider is None
+        and permission_store is not None
+        and permission_store.is_admin(host.user_id)
+    ):
         return host
     raise HTTPException(status_code=403, detail="not your host")
 
@@ -281,7 +288,8 @@ def resolve_host_launch(
     :raises HTTPException: 404 if the host or session is missing (or the
         session is not owned by the caller — 404, not 403, so other
         users' sessions aren't enumerable); 403 if the host is owned by
-        a different non-admin user.
+        a different non-admin user, or is another user's server-managed
+        sandbox.
     :raises OmnigentError: 409 (CONFLICT) if the host is genuinely offline,
         or 400 (WRONG_REPLICA) if it is live but its tunnel is on another
         replica (a wrong-replica landing — the caller re-addresses keyless).

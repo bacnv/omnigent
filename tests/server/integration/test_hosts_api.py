@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 
+from omnigent.db.utils import now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
@@ -1167,6 +1168,60 @@ async def test_list_hosts_includes_admin_owned_hosts(
         assert [h["host_id"] for h in admin_hosts] == ["b2c3d4e5f60718293a4b5c6d7e8f901a"], (
             f"Admin listing must not duplicate own host, got {admin_hosts}."
         )
+
+
+async def test_list_hosts_hides_an_admins_private_sandboxes(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """The admin grant shares the admin's machines, not their sandboxes."""
+    app, _reg, host_store, _cs = multi_user_app
+    host_store.upsert_on_connect(
+        "b2c3d4e5f60718293a4b5c6d7e8f901a", "admin-laptop", "admin@test.com"
+    )
+    host_store.register_managed_host(
+        host_id="a4b5c6d7e8f901a2b3c4d5e6f708192a",
+        name="admin-sandbox",
+        user_id="admin@test.com",
+        token="admin-sandbox-token",
+        provider="modal",
+        sandbox_id="sb-admin",
+        token_expires_at=now_epoch() + 3600,
+    )
+    app.state.permission_store.ensure_user("admin@test.com")
+    app.state.permission_store.set_admin("admin@test.com", True)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/v1/hosts", headers={"x-test-user": "bob@test.com"})
+
+    assert resp.status_code == 200
+    host_ids = {h["host_id"] for h in resp.json()["hosts"]}
+    assert host_ids == {"b2c3d4e5f60718293a4b5c6d7e8f901a"}
+
+
+async def test_get_host_hides_an_admins_private_sandbox(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Resolving an admin's sandbox by id is refused for another user."""
+    app, _reg, host_store, _cs = multi_user_app
+    host_id = "a4b5c6d7e8f901a2b3c4d5e6f708192a"
+    host_store.register_managed_host(
+        host_id=host_id,
+        name="admin-sandbox",
+        user_id="admin@test.com",
+        token="admin-sandbox-token",
+        provider="modal",
+        sandbox_id="sb-admin",
+        token_expires_at=now_epoch() + 3600,
+    )
+    app.state.permission_store.ensure_user("admin@test.com")
+    app.state.permission_store.set_admin("admin@test.com", True)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{host_id}", headers={"x-test-user": "bob@test.com"})
+        own = await client.get(f"/v1/hosts/{host_id}", headers={"x-test-user": "admin@test.com"})
+
+    assert resp.status_code == 403
+    assert own.status_code == 200
 
 
 async def test_get_host_403_wrong_owner(
